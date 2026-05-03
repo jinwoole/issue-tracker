@@ -1,0 +1,3615 @@
+use anyhow::{anyhow, Context, Result};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post};
+use axum::{Json, Router};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use hmac::{Hmac, Mac};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use sqlx::sqlite::SqliteRow;
+use sqlx::{QueryBuilder, Row, SqlitePool, Transaction};
+use std::collections::{BTreeMap, HashSet};
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::Arc;
+use time::format_description::well_known::Rfc3339;
+use time::{Duration, OffsetDateTime};
+use tokio::net::TcpListener;
+use tracing::{error, info};
+use tracing_subscriber::EnvFilter;
+use ulid::Ulid;
+use url::form_urlencoded;
+
+mod http;
+mod mcp;
+mod openapi;
+mod storage;
+mod support;
+
+use http::*;
+use mcp::*;
+use openapi::*;
+use storage::*;
+use support::*;
+
+type HmacSha256 = Hmac<Sha256>;
+
+#[derive(Parser)]
+#[command(
+    name = "issue-tracker",
+    version,
+    about = "A tiny issue engine for agents, automation, and humans."
+)]
+struct Cli {
+    #[arg(long, global = true, env = "ISSUE_TRACKER_WORKSPACE")]
+    workspace: Option<PathBuf>,
+    #[arg(long, global = true, env = "ISSUE_TRACKER_DATABASE_URL")]
+    db: Option<PathBuf>,
+    #[arg(long, global = true, env = "ISSUE_TRACKER_ACTOR")]
+    actor: Option<String>,
+    #[arg(long, global = true, env = "ISSUE_TRACKER_TOKEN")]
+    token: Option<String>,
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Init(InitArgs),
+    Serve(ServeArgs),
+    Mcp(McpArgs),
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+    Actor {
+        #[command(subcommand)]
+        command: ActorCommand,
+    },
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
+    Db {
+        #[command(subcommand)]
+        command: DbCommand,
+    },
+    Health,
+    Import {
+        #[command(subcommand)]
+        command: ImportCommand,
+    },
+    Export {
+        #[command(subcommand)]
+        command: ExportCommand,
+    },
+}
+
+#[derive(Args)]
+struct InitArgs {
+    #[arg(long, default_value = "default-workspace")]
+    name: String,
+    #[arg(long, default_value = "CORE")]
+    project: String,
+}
+
+#[derive(Args)]
+struct ServeArgs {
+    #[arg(long, default_value = "127.0.0.1:8787")]
+    addr: SocketAddr,
+    #[arg(long, default_value_t = false)]
+    require_token: bool,
+}
+
+#[derive(Args)]
+struct McpArgs {
+    #[arg(long, default_value_t = true)]
+    stdio: bool,
+    #[arg(long)]
+    actor: Option<String>,
+    #[arg(long = "scope")]
+    scopes: Vec<String>,
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    Validate,
+    Apply {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Export,
+}
+
+#[derive(Subcommand)]
+enum ActorCommand {
+    Create(ActorCreateArgs),
+    List,
+    Show { handle: String },
+    Disable { handle: String },
+    SetRole(ActorRoleArgs),
+}
+
+#[derive(Args, Deserialize)]
+struct ActorCreateArgs {
+    #[arg(long, value_enum)]
+    kind: ActorKind,
+    #[arg(long)]
+    handle: String,
+    #[arg(long = "name")]
+    display_name: String,
+}
+
+#[derive(Args, Deserialize)]
+struct ActorRoleArgs {
+    #[arg(long)]
+    handle: String,
+    #[arg(long)]
+    role: String,
+    #[arg(long)]
+    project: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum TokenCommand {
+    Create(TokenCreateArgs),
+    List,
+    Revoke { token_id: String },
+}
+
+#[derive(Args, Deserialize)]
+struct TokenCreateArgs {
+    #[arg(long)]
+    actor: String,
+    #[arg(long, default_value = "default")]
+    name: String,
+    #[arg(long = "scope")]
+    scopes: Vec<String>,
+    #[arg(long = "project")]
+    projects: Vec<String>,
+    #[arg(long)]
+    expires_in: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum DbCommand {
+    Status,
+    Migrate,
+}
+
+#[derive(Subcommand)]
+enum ImportCommand {
+    Preview { file: PathBuf },
+    Run { file: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum ExportCommand {
+    Issuepack {
+        #[arg(long)]
+        output: PathBuf,
+    },
+    Jsonl {
+        #[arg(long)]
+        output: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ActorKind {
+    Human,
+    Agent,
+    Service,
+    System,
+}
+
+impl std::fmt::Display for ActorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let value = match self {
+            ActorKind::Human => "human",
+            ActorKind::Agent => "agent",
+            ActorKind::Service => "service",
+            ActorKind::System => "system",
+        };
+        f.write_str(value)
+    }
+}
+
+impl FromStr for ActorKind {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "human" => Ok(Self::Human),
+            "agent" => Ok(Self::Agent),
+            "service" => Ok(Self::Service),
+            "system" => Ok(Self::System),
+            _ => Err(anyhow!("invalid actor kind: {s}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ConfigFile {
+    workspace: WorkspaceConfig,
+    defaults: DefaultsConfig,
+    #[serde(default)]
+    projects: BTreeMap<String, ProjectConfig>,
+    #[serde(default)]
+    statuses: BTreeMap<String, StatusConfig>,
+    #[serde(default)]
+    priorities: BTreeMap<String, PriorityConfig>,
+    #[serde(default)]
+    labels: BTreeMap<String, LabelConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WorkspaceConfig {
+    name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DefaultsConfig {
+    project: String,
+    status: String,
+    priority: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProjectConfig {
+    name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StatusConfig {
+    order: i64,
+    category: String,
+    closed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PriorityConfig {
+    order: i64,
+    label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LabelConfig {
+    #[serde(default)]
+    name: Option<String>,
+    color: Option<String>,
+    description: Option<String>,
+}
+
+#[derive(Clone)]
+struct AppState {
+    pool: SqlitePool,
+    workspace: WorkspacePaths,
+    config: Arc<ConfigFile>,
+    secret: Arc<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+struct WorkspacePaths {
+    root: PathBuf,
+    config: PathBuf,
+    db: PathBuf,
+    secret: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+struct AuthContext {
+    request_id: String,
+    actor_id: String,
+    actor_handle: String,
+    actor_kind: ActorKind,
+    identity_id: Option<String>,
+    scopes: HashSet<String>,
+    project_allowlist: HashSet<String>,
+    external: Value,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+enum Action {
+    IssueRead,
+    IssueCreate,
+    IssueUpdate,
+    IssueComment,
+    IssueStatus,
+    IssueAssign,
+    IssueLink,
+    IssueArchive,
+    LabelManage,
+    ProjectManage,
+    ConfigWrite,
+    ActorManage,
+    TokenManage,
+    ImportRun,
+    ExportRun,
+    EventRead,
+    ExternalWrite,
+}
+
+impl Action {
+    fn scope(self) -> &'static str {
+        match self {
+            Self::IssueRead => "issue:read",
+            Self::IssueCreate => "issue:create",
+            Self::IssueUpdate => "issue:update",
+            Self::IssueComment => "issue:comment",
+            Self::IssueStatus => "issue:status",
+            Self::IssueAssign => "issue:assign",
+            Self::IssueLink => "issue:link",
+            Self::IssueArchive => "issue:archive",
+            Self::LabelManage => "label:manage",
+            Self::ProjectManage => "project:manage",
+            Self::ConfigWrite => "config:write",
+            Self::ActorManage => "actor:manage",
+            Self::TokenManage => "token:manage",
+            Self::ImportRun => "import:run",
+            Self::ExportRun => "export:run",
+            Self::EventRead => "event:read",
+            Self::ExternalWrite => "external:write",
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct Page<T> {
+    items: Vec<T>,
+    next_cursor: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ActorView {
+    id: String,
+    kind: String,
+    handle: String,
+    display_name: String,
+    status: String,
+    created_at: String,
+    updated_at: String,
+    metadata: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct TokenSummary {
+    id: String,
+    actor: ActorLite,
+    name: String,
+    scopes: Vec<String>,
+    project_allowlist: Vec<String>,
+    created_at: String,
+    expires_at: Option<String>,
+    last_used_at: Option<String>,
+    revoked_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CreatedToken {
+    token: String,
+    token_summary: TokenSummary,
+    actor: ActorLite,
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct ActorLite {
+    handle: String,
+    display_name: String,
+}
+
+#[derive(Debug, Serialize)]
+struct IssueView {
+    id: String,
+    key: String,
+    project: String,
+    number: i64,
+    title: String,
+    body: String,
+    status: String,
+    priority: Option<String>,
+    labels: Vec<String>,
+    assignee: Option<ActorLite>,
+    reporter: Option<ActorLite>,
+    external: Value,
+    metadata: Value,
+    created_at: String,
+    updated_at: String,
+    closed_at: Option<String>,
+    archived_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CommentView {
+    id: String,
+    issue_key: String,
+    author: ActorLite,
+    body: String,
+    created_at: String,
+    updated_at: Option<String>,
+    archived_at: Option<String>,
+    metadata: Value,
+    external: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct EventView {
+    id: String,
+    project: Option<String>,
+    entity_type: String,
+    entity_id: String,
+    issue_key: Option<String>,
+    actor: ActorLite,
+    action: String,
+    payload: Value,
+    created_at: String,
+    request_id: Option<String>,
+    external: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct ProjectView {
+    id: String,
+    key: String,
+    name: String,
+    status: String,
+    next_issue_number: i64,
+    created_at: String,
+    updated_at: String,
+    metadata: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct LabelView {
+    id: String,
+    name: String,
+    color: Option<String>,
+    description: Option<String>,
+    created_at: String,
+    updated_at: String,
+    metadata: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct LinkView {
+    id: String,
+    source: String,
+    target: String,
+    link_type: String,
+    created_at: String,
+    created_by: ActorLite,
+    metadata: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateIssueInput {
+    project: Option<String>,
+    title: String,
+    #[serde(default)]
+    body: String,
+    priority: Option<String>,
+    #[serde(default)]
+    labels: Vec<String>,
+    assignee: Option<String>,
+    #[serde(default)]
+    metadata: Value,
+    #[serde(default)]
+    external: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateIssueInput {
+    title: Option<String>,
+    body: Option<String>,
+    priority: Option<Option<String>>,
+    assignee: Option<Option<String>>,
+    #[serde(default)]
+    metadata: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StatusInput {
+    status: String,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AssignInput {
+    assignee: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CommentInput {
+    body: String,
+    #[serde(default)]
+    metadata: Value,
+    #[serde(default)]
+    external: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateCommentInput {
+    body: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LabelInput {
+    name: String,
+    color: Option<String>,
+    description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IssueLabelInput {
+    label: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LinkInput {
+    target: String,
+    link_type: String,
+    #[serde(default)]
+    metadata: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExternalInput {
+    #[serde(flatten)]
+    external: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListQuery {
+    limit: Option<i64>,
+    cursor: Option<String>,
+    q: Option<String>,
+    project: Option<String>,
+    status: Option<String>,
+    label: Option<String>,
+    assignee: Option<String>,
+    reporter: Option<String>,
+    priority: Option<String>,
+    archived: Option<bool>,
+    sort: Option<String>,
+}
+
+impl ListQuery {
+    fn default_for_resource() -> Self {
+        Self {
+            limit: Some(50),
+            cursor: None,
+            q: None,
+            project: None,
+            status: None,
+            label: None,
+            assignee: None,
+            reporter: None,
+            priority: None,
+            archived: Some(false),
+            sort: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateProjectInput {
+    key: String,
+    name: String,
+    #[serde(default = "active_status")]
+    status: String,
+    #[serde(default)]
+    metadata: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateProjectInput {
+    name: Option<String>,
+    status: Option<String>,
+    metadata: Option<Value>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, thiserror::Error)]
+enum IssueTrackerError {
+    #[error("{entity} not found: {key}")]
+    NotFound { entity: String, key: String },
+    #[error("unauthorized")]
+    Unauthorized,
+    #[error("missing required scope: {required}")]
+    Forbidden { required: String },
+    #[error("{field}: {message}")]
+    Validation { field: String, message: String },
+    #[error("{message}")]
+    Conflict { message: String },
+    #[error("{message}")]
+    Storage { message: String },
+    #[error("{message}")]
+    Config { message: String },
+    #[error("{message}")]
+    Import { message: String },
+    #[error("{message}")]
+    ExternalRef { message: String },
+}
+
+impl IntoResponse for IssueTrackerError {
+    fn into_response(self) -> Response {
+        let (status, code) = match self {
+            IssueTrackerError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
+            IssueTrackerError::Forbidden { .. } => (StatusCode::FORBIDDEN, "forbidden"),
+            IssueTrackerError::NotFound { .. } => (StatusCode::NOT_FOUND, "not_found"),
+            IssueTrackerError::Validation { .. } => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "validation")
+            }
+            IssueTrackerError::Conflict { .. } => (StatusCode::CONFLICT, "conflict"),
+            IssueTrackerError::Config { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "config"),
+            IssueTrackerError::Import { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "import"),
+            IssueTrackerError::ExternalRef { .. } => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "external_ref")
+            }
+            IssueTrackerError::Storage { .. } => (StatusCode::INTERNAL_SERVER_ERROR, "storage"),
+        };
+        let message = self.to_string();
+        (
+            status,
+            Json(json!({
+                "error": {
+                    "code": code,
+                    "message": message,
+                    "details": {}
+                }
+            })),
+        )
+            .into_response()
+    }
+}
+
+impl From<sqlx::Error> for IssueTrackerError {
+    fn from(value: sqlx::Error) -> Self {
+        Self::Storage {
+            message: value.to_string(),
+        }
+    }
+}
+
+impl From<anyhow::Error> for IssueTrackerError {
+    fn from(value: anyhow::Error) -> Self {
+        let message = value.to_string();
+        if let Some(required) = message.strip_prefix("__forbidden__:") {
+            return Self::Forbidden {
+                required: required.to_string(),
+            };
+        }
+        Self::Validation {
+            field: "request".to_string(),
+            message,
+        }
+    }
+}
+
+type HttpResult<T> = std::result::Result<Json<T>, IssueTrackerError>;
+
+pub async fn run() -> Result<()> {
+    let cli = Cli::parse();
+    init_tracing();
+
+    match &cli.command {
+        Command::Init(args) => {
+            let paths = workspace_paths(&cli, true)?;
+            let output = init_workspace(&paths, args).await?;
+            print_output(cli.json, &output)?;
+        }
+        Command::Serve(args) => {
+            if is_external_bind(args.addr) && !args.require_token {
+                return Err(anyhow!(
+                    "external bind requires token authentication; use --require-token"
+                ));
+            }
+            let state = load_state(&cli).await?;
+            serve_http(state, args.addr).await?;
+        }
+        Command::Mcp(args) => {
+            if !args.stdio {
+                return Err(anyhow!("only --stdio MCP transport is implemented"));
+            }
+            let state = load_state(&cli).await?;
+            serve_mcp_stdio(state, args).await?;
+        }
+        Command::Config { command } => {
+            let paths = workspace_paths(&cli, false)?;
+            match command {
+                ConfigCommand::Validate => {
+                    let cfg = load_config(&paths.config)?;
+                    let report = validate_config(&cfg);
+                    print_output(cli.json, &report)?;
+                    if !report["valid"].as_bool().unwrap_or(false) {
+                        std::process::exit(1);
+                    }
+                }
+                ConfigCommand::Apply { dry_run } => {
+                    let state = load_state(&cli).await?;
+                    let cfg = load_config(&paths.config)?;
+                    let report = apply_config(&state, &cfg, *dry_run).await?;
+                    print_output(cli.json, &report)?;
+                }
+                ConfigCommand::Export => {
+                    let cfg = load_config(&paths.config)?;
+                    if cli.json {
+                        print_output(true, &cfg)?;
+                    } else {
+                        println!("{}", toml::to_string_pretty(&cfg)?);
+                    }
+                }
+            }
+        }
+        Command::Actor { command } => {
+            let state = load_state(&cli).await?;
+            match command {
+                ActorCommand::Create(args) => {
+                    let actor = create_actor(&state, args, None).await?;
+                    print_output(cli.json, &actor)?;
+                }
+                ActorCommand::List => {
+                    let actors = list_actors(&state).await?;
+                    print_output(
+                        cli.json,
+                        &Page {
+                            items: actors,
+                            next_cursor: None,
+                        },
+                    )?;
+                }
+                ActorCommand::Show { handle } => {
+                    let actor = get_actor_view(&state.pool, handle).await?;
+                    print_output(cli.json, &actor)?;
+                }
+                ActorCommand::Disable { handle } => {
+                    let actor = disable_actor(&state, handle).await?;
+                    print_output(cli.json, &actor)?;
+                }
+                ActorCommand::SetRole(args) => {
+                    let membership = set_actor_role(&state, args, None).await?;
+                    print_output(cli.json, &membership)?;
+                }
+            }
+        }
+        Command::Token { command } => {
+            let state = load_state(&cli).await?;
+            match command {
+                TokenCommand::Create(args) => {
+                    let token = create_token(&state, args).await?;
+                    print_output(cli.json, &token)?;
+                }
+                TokenCommand::List => {
+                    let tokens = list_tokens(&state.pool).await?;
+                    print_output(
+                        cli.json,
+                        &Page {
+                            items: tokens,
+                            next_cursor: None,
+                        },
+                    )?;
+                }
+                TokenCommand::Revoke { token_id } => {
+                    let token = revoke_token(&state, token_id).await?;
+                    print_output(cli.json, &token)?;
+                }
+            }
+        }
+        Command::Db { command } => {
+            let state = load_state(&cli).await?;
+            match command {
+                DbCommand::Status => {
+                    let counts = db_status(&state.pool).await?;
+                    print_output(cli.json, &counts)?;
+                }
+                DbCommand::Migrate => {
+                    migrate(&state.pool).await?;
+                    print_output(cli.json, &json!({"migrated": true}))?;
+                }
+            }
+        }
+        Command::Health => {
+            let state = load_state(&cli).await?;
+            sqlx::query("SELECT 1").execute(&state.pool).await?;
+            print_output(cli.json, &json!({"ok": true}))?;
+        }
+        Command::Import { command } => {
+            let state = load_state(&cli).await?;
+            match command {
+                ImportCommand::Preview { file } => {
+                    let report = import_preview(file)?;
+                    record_system_event(
+                        &state,
+                        "import.previewed",
+                        "import",
+                        "preview",
+                        report.clone(),
+                    )
+                    .await?;
+                    print_output(cli.json, &report)?;
+                }
+                ImportCommand::Run { file } => {
+                    let report = import_run(&state, file).await?;
+                    print_output(cli.json, &report)?;
+                }
+            }
+        }
+        Command::Export { command } => {
+            let state = load_state(&cli).await?;
+            match command {
+                ExportCommand::Issuepack { output } => {
+                    let report = export_issuepack(&state, output).await?;
+                    print_output(cli.json, &report)?;
+                }
+                ExportCommand::Jsonl { output } => {
+                    let report = export_jsonl(&state, output).await?;
+                    print_output(cli.json, &report)?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn init_tracing() {
+    let filter =
+        env::var("ISSUE_TRACKER_LOG").unwrap_or_else(|_| "warn,issue_tracker=info".to_string());
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::new(filter))
+        .with_target(false)
+        .try_init();
+}
+
+fn active_status() -> String {
+    "active".to_string()
+}
+
+fn print_output<T: Serialize>(_as_json: bool, value: &T) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+fn workspace_paths(cli: &Cli, for_init: bool) -> Result<WorkspacePaths> {
+    let root = if let Some(path) = &cli.workspace {
+        path.clone()
+    } else if let Ok(path) = env::var("ISSUE_TRACKER_WORKSPACE") {
+        PathBuf::from(path)
+    } else if for_init {
+        env::current_dir()?.join(".issue-tracker")
+    } else {
+        find_workspace(env::current_dir()?)?
+    };
+    let db = cli
+        .db
+        .clone()
+        .unwrap_or_else(|| root.join("issue-tracker.sqlite"));
+    Ok(WorkspacePaths {
+        config: root.join("config.toml"),
+        secret: root.join("secret"),
+        db,
+        root,
+    })
+}
+
+fn find_workspace(mut dir: PathBuf) -> Result<PathBuf> {
+    loop {
+        let candidate = dir.join(".issue-tracker");
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+        if !dir.pop() {
+            return Err(anyhow!(
+                "workspace not found; run issue-tracker init or pass --workspace"
+            ));
+        }
+    }
+}
+
+async fn load_state(cli: &Cli) -> Result<AppState> {
+    let paths = workspace_paths(cli, false)?;
+    let config = Arc::new(load_config(&paths.config)?);
+    let secret = Arc::new(fs::read(&paths.secret).with_context(|| {
+        format!(
+            "failed to read workspace secret at {}",
+            paths.secret.display()
+        )
+    })?);
+    let pool = connect_db(&paths.db).await?;
+    migrate(&pool).await?;
+    Ok(AppState {
+        pool,
+        workspace: paths,
+        config,
+        secret,
+    })
+}
+
+async fn init_workspace(paths: &WorkspacePaths, args: &InitArgs) -> Result<Value> {
+    validate_project_key(&args.project)?;
+    fs::create_dir_all(&paths.root)?;
+    fs::create_dir_all(paths.root.join("exports"))?;
+    fs::create_dir_all(paths.root.join("imports"))?;
+    if !paths.secret.exists() {
+        let mut secret = [0_u8; 32];
+        rand::thread_rng().fill_bytes(&mut secret);
+        fs::write(&paths.secret, URL_SAFE_NO_PAD.encode(secret))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&paths.secret, fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    if !paths.config.exists() {
+        fs::write(&paths.config, default_config(args)?)?;
+    }
+    let cfg = load_config(&paths.config)?;
+    let pool = connect_db(&paths.db).await?;
+    migrate(&pool).await?;
+    let now = now()?;
+    let workspace_id = new_id();
+    let project_id = new_id();
+    let system_actor_id = new_id();
+    let local_actor_id = new_id();
+    let owner_membership_id = new_id();
+    let system_membership_id = new_id();
+    let snapshot_id = new_id();
+    let local_handle = env::var("USER").unwrap_or_else(|_| "local".to_string());
+    let config_toml = fs::read_to_string(&paths.config)?;
+    let content_hash = digest_hex(config_toml.as_bytes());
+
+    sqlx::query(
+        r#"
+        INSERT OR IGNORE INTO workspaces (workspace_id, name, default_project_id, created_at, updated_at, metadata_json)
+        VALUES (?1, ?2, ?3, ?4, ?4, '{}')
+        "#,
+    )
+    .bind(&workspace_id)
+    .bind(&args.name)
+    .bind(&project_id)
+    .bind(&now)
+    .execute(&pool)
+    .await?;
+
+    let workspace_id = get_workspace_id(&pool).await?;
+    sqlx::query("INSERT OR IGNORE INTO projects (project_id, workspace_id, key, name, status, next_issue_number, created_at, updated_at, metadata_json) VALUES (?1, ?2, ?3, ?4, 'active', 1, ?5, ?5, '{}')")
+        .bind(&project_id)
+        .bind(&workspace_id)
+        .bind(&args.project)
+        .bind(cfg.projects.get(&args.project).map(|p| p.name.as_str()).unwrap_or(&args.project))
+        .bind(&now)
+        .execute(&pool)
+        .await?;
+    let project_id = get_project_id(&pool, &args.project).await?;
+    sqlx::query("UPDATE workspaces SET default_project_id = ?1, name = ?2, updated_at = ?3")
+        .bind(&project_id)
+        .bind(&args.name)
+        .bind(&now)
+        .execute(&pool)
+        .await?;
+
+    sqlx::query("INSERT OR IGNORE INTO actors (actor_id, workspace_id, kind, handle, display_name, status, created_at, updated_at, metadata_json) VALUES (?1, ?2, 'system', 'system', 'System', 'active', ?3, ?3, '{}')")
+        .bind(&system_actor_id)
+        .bind(&workspace_id)
+        .bind(&now)
+        .execute(&pool)
+        .await?;
+    let system_actor_id = get_actor_id(&pool, "system").await?;
+
+    sqlx::query("INSERT OR IGNORE INTO actors (actor_id, workspace_id, kind, handle, display_name, status, created_at, updated_at, metadata_json) VALUES (?1, ?2, 'human', ?3, ?3, 'active', ?4, ?4, '{}')")
+        .bind(&local_actor_id)
+        .bind(&workspace_id)
+        .bind(&local_handle)
+        .bind(&now)
+        .execute(&pool)
+        .await?;
+    let local_actor_id = get_actor_id(&pool, &local_handle).await?;
+    sqlx::query("INSERT OR IGNORE INTO memberships (membership_id, actor_id, workspace_id, project_id, role, created_at, created_by_actor_id, metadata_json) VALUES (?1, ?2, ?3, NULL, 'owner', ?4, ?5, '{}')")
+        .bind(&owner_membership_id)
+        .bind(&local_actor_id)
+        .bind(&workspace_id)
+        .bind(&now)
+        .bind(&system_actor_id)
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT OR IGNORE INTO memberships (membership_id, actor_id, workspace_id, project_id, role, created_at, created_by_actor_id, metadata_json) VALUES (?1, ?2, ?3, NULL, 'owner', ?4, ?2, '{}')")
+        .bind(&system_membership_id)
+        .bind(&system_actor_id)
+        .bind(&workspace_id)
+        .bind(&now)
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT OR IGNORE INTO config_snapshots (config_snapshot_id, workspace_id, version, content_toml, content_hash, created_at, created_by_actor_id) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6)")
+        .bind(&snapshot_id)
+        .bind(&workspace_id)
+        .bind(&config_toml)
+        .bind(&content_hash)
+        .bind(&now)
+        .bind(&system_actor_id)
+        .execute(&pool)
+        .await?;
+
+    sync_config_catalog(&pool, &cfg).await?;
+    record_event_pool(
+        &pool,
+        &workspace_id,
+        Some(&project_id),
+        "project",
+        &project_id,
+        None,
+        &system_actor_id,
+        "project.created",
+        json!({"key": args.project, "name": args.name}),
+        None,
+        None,
+    )
+    .await?;
+    record_event_pool(
+        &pool,
+        &workspace_id,
+        None,
+        "config",
+        &snapshot_id,
+        None,
+        &system_actor_id,
+        "config.applied",
+        json!({"version": 1}),
+        None,
+        None,
+    )
+    .await?;
+
+    Ok(json!({
+        "workspace": {"id": workspace_id, "name": args.name},
+        "default_project": {"id": project_id, "key": args.project},
+        "path": paths.root,
+    }))
+}
+
+fn default_config(args: &InitArgs) -> Result<String> {
+    Ok(format!(
+        r#"[workspace]
+name = "{}"
+
+[defaults]
+project = "{}"
+status = "open"
+priority = "p2"
+
+[projects.{}]
+name = "{}"
+
+[statuses.open]
+order = 10
+category = "open"
+closed = false
+
+[statuses.in_progress]
+order = 20
+category = "active"
+closed = false
+
+[statuses.blocked]
+order = 30
+category = "blocked"
+closed = false
+
+[statuses.done]
+order = 40
+category = "closed"
+closed = true
+
+[priorities.p0]
+order = 0
+label = "Urgent"
+
+[priorities.p1]
+order = 1
+label = "High"
+
+[priorities.p2]
+order = 2
+label = "Normal"
+
+[priorities.p3]
+order = 3
+label = "Low"
+
+[labels.bug]
+color = "red"
+description = "Incorrect behavior"
+
+[labels.feature]
+color = "blue"
+description = "New capability"
+
+[labels.needs_triage]
+name = "needs-triage"
+color = "yellow"
+description = "Requires initial review"
+"#,
+        args.name, args.project, args.project, args.project
+    ))
+}
+
+fn load_config(path: &Path) -> Result<ConfigFile> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read config at {}", path.display()))?;
+    let config: ConfigFile = toml::from_str(&raw)?;
+    let report = validate_config(&config);
+    if !report["valid"].as_bool().unwrap_or(false) {
+        return Err(anyhow!("invalid config: {}", report));
+    }
+    Ok(config)
+}
+
+fn validate_config(config: &ConfigFile) -> Value {
+    let mut errors = Vec::new();
+    if config.workspace.name.trim().is_empty() {
+        errors.push(json!({"field": "workspace.name", "message": "required"}));
+    }
+    if validate_project_key(&config.defaults.project).is_err() {
+        errors.push(json!({"field": "defaults.project", "message": "invalid project key"}));
+    }
+    if !config.projects.contains_key(&config.defaults.project) {
+        errors.push(json!({"field": "defaults.project", "message": "project is not defined"}));
+    }
+    if !config.statuses.contains_key(&config.defaults.status) {
+        errors.push(json!({"field": "defaults.status", "message": "status is not defined"}));
+    }
+    if let Some(priority) = &config.defaults.priority {
+        if !config.priorities.contains_key(priority) {
+            errors
+                .push(json!({"field": "defaults.priority", "message": "priority is not defined"}));
+        }
+    }
+    for key in config.projects.keys() {
+        if validate_project_key(key).is_err() {
+            errors.push(
+                json!({"field": format!("projects.{key}"), "message": "invalid project key"}),
+            );
+        }
+    }
+    for (key, label) in &config.labels {
+        let name = label.name.as_deref().unwrap_or(key);
+        if validate_label_name(name).is_err() {
+            errors.push(json!({
+                "field": format!("labels.{key}.name"),
+                "message": "label name must be lowercase kebab-case"
+            }));
+        }
+    }
+    json!({"valid": errors.is_empty(), "errors": errors})
+}
+
+async fn apply_config(state: &AppState, cfg: &ConfigFile, dry_run: bool) -> Result<Value> {
+    let report = validate_config(cfg);
+    if !report["valid"].as_bool().unwrap_or(false) {
+        return Ok(json!({"valid": false, "dry_run": dry_run, "errors": report["errors"].clone()}));
+    }
+    let plan = json!({
+        "projects": cfg.projects.keys().collect::<Vec<_>>(),
+        "statuses": cfg.statuses.keys().collect::<Vec<_>>(),
+        "priorities": cfg.priorities.keys().collect::<Vec<_>>(),
+        "labels": cfg.labels.keys().collect::<Vec<_>>()
+    });
+    if dry_run {
+        return Ok(json!({"valid": true, "dry_run": true, "plan": plan, "applied": false}));
+    }
+    let workspace_id = get_workspace_id(&state.pool).await?;
+    let actor_id = get_actor_id(&state.pool, "system").await?;
+    let content = toml::to_string_pretty(cfg)?;
+    let mut tx = state.pool.begin().await?;
+    sync_config_catalog_tx(&mut tx, &workspace_id, cfg).await?;
+    let version: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) + 1 FROM config_snapshots")
+            .fetch_one(&mut *tx)
+            .await?;
+    sqlx::query("INSERT INTO config_snapshots (config_snapshot_id, workspace_id, version, content_toml, content_hash, created_at, created_by_actor_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+        .bind(new_id())
+        .bind(&workspace_id)
+        .bind(version)
+        .bind(&content)
+        .bind(digest_hex(content.as_bytes()))
+        .bind(now()?)
+        .bind(&actor_id)
+        .execute(&mut *tx)
+        .await?;
+    record_event_tx(
+        &mut tx,
+        &workspace_id,
+        None,
+        "config",
+        &workspace_id,
+        None,
+        &actor_id,
+        "config.applied",
+        json!({"version": version}),
+        None,
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(json!({"valid": true, "dry_run": false, "plan": plan, "applied": true, "version": version}))
+}
+
+async fn sync_config_catalog(pool: &SqlitePool, cfg: &ConfigFile) -> Result<()> {
+    let workspace_id = get_workspace_id(pool).await?;
+    let mut tx = pool.begin().await?;
+    sync_config_catalog_tx(&mut tx, &workspace_id, cfg).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn sync_config_catalog_tx(
+    tx: &mut Transaction<'_, sqlx::Sqlite>,
+    workspace_id: &str,
+    cfg: &ConfigFile,
+) -> Result<()> {
+    let now = now()?;
+    for (key, project) in &cfg.projects {
+        validate_project_key(key)?;
+        sqlx::query("INSERT OR IGNORE INTO projects (project_id, workspace_id, key, name, status, next_issue_number, created_at, updated_at, metadata_json) VALUES (?1, ?2, ?3, ?4, 'active', 1, ?5, ?5, '{}')")
+            .bind(new_id())
+            .bind(workspace_id)
+            .bind(key)
+            .bind(&project.name)
+            .bind(&now)
+            .execute(&mut **tx)
+            .await?;
+    }
+    for (key, label) in &cfg.labels {
+        let name = label.name.as_deref().unwrap_or(key);
+        validate_label_name(name)?;
+        sqlx::query("INSERT OR IGNORE INTO labels (label_id, workspace_id, name, color, description, created_at, updated_at, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, '{}')")
+            .bind(new_id())
+            .bind(workspace_id)
+            .bind(name)
+            .bind(&label.color)
+            .bind(&label.description)
+            .bind(&now)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn create_actor(
+    state: &AppState,
+    args: &ActorCreateArgs,
+    ctx: Option<&AuthContext>,
+) -> Result<ActorView> {
+    if let Some(ctx) = ctx {
+        authorize(&state.pool, ctx, Action::ActorManage, None, None)
+            .await
+            .map_err(anyhow_from_tracker)?;
+    }
+    validate_actor_handle(&args.handle)?;
+    let workspace_id = get_workspace_id(&state.pool).await?;
+    let actor_id = new_id();
+    let now = now()?;
+    let creator = ctx
+        .map(|c| c.actor_id.clone())
+        .unwrap_or(get_actor_id(&state.pool, "system").await?);
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("INSERT INTO actors (actor_id, workspace_id, kind, handle, display_name, status, created_at, updated_at, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?6, '{}')")
+        .bind(&actor_id)
+        .bind(&workspace_id)
+        .bind(args.kind.to_string())
+        .bind(&args.handle)
+        .bind(&args.display_name)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    let role = "member";
+    sqlx::query("INSERT OR IGNORE INTO memberships (membership_id, actor_id, workspace_id, project_id, role, created_at, created_by_actor_id, metadata_json) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, '{}')")
+        .bind(new_id())
+        .bind(&actor_id)
+        .bind(&workspace_id)
+        .bind(role)
+        .bind(&now)
+        .bind(&creator)
+        .execute(&mut *tx)
+        .await?;
+    record_event_tx(
+        &mut tx,
+        &workspace_id,
+        None,
+        "actor",
+        &actor_id,
+        None,
+        &creator,
+        "actor.created",
+        json!({"handle": args.handle, "kind": args.kind.to_string()}),
+        ctx.map(|c| c.request_id.as_str()),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    get_actor_view(&state.pool, &args.handle).await
+}
+
+async fn list_actors(state: &AppState) -> Result<Vec<ActorView>> {
+    let rows = sqlx::query("SELECT * FROM actors ORDER BY handle ASC")
+        .fetch_all(&state.pool)
+        .await?;
+    rows.into_iter().map(actor_from_row).collect()
+}
+
+async fn get_actor_view(pool: &SqlitePool, handle: &str) -> Result<ActorView> {
+    let row = sqlx::query("SELECT * FROM actors WHERE handle = ?1")
+        .bind(handle)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| anyhow!("actor not found: {handle}"))?;
+    actor_from_row(row)
+}
+
+async fn disable_actor(state: &AppState, handle: &str) -> Result<ActorView> {
+    let actor_id = get_actor_id(&state.pool, handle).await?;
+    let now = now()?;
+    let workspace_id = get_workspace_id(&state.pool).await?;
+    let system_id = get_actor_id(&state.pool, "system").await?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("UPDATE actors SET status = 'disabled', updated_at = ?1 WHERE actor_id = ?2")
+        .bind(&now)
+        .bind(&actor_id)
+        .execute(&mut *tx)
+        .await?;
+    record_event_tx(
+        &mut tx,
+        &workspace_id,
+        None,
+        "actor",
+        &actor_id,
+        None,
+        &system_id,
+        "actor.disabled",
+        json!({"handle": handle}),
+        None,
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    get_actor_view(&state.pool, handle).await
+}
+
+async fn set_actor_role(
+    state: &AppState,
+    args: &ActorRoleArgs,
+    ctx: Option<&AuthContext>,
+) -> Result<Value> {
+    if let Some(ctx) = ctx {
+        authorize(&state.pool, ctx, Action::ActorManage, None, None)
+            .await
+            .map_err(anyhow_from_tracker)?;
+    }
+    validate_role(&args.role)?;
+    let actor_id = get_actor_id(&state.pool, &args.handle).await?;
+    let workspace_id = get_workspace_id(&state.pool).await?;
+    let project_id = if let Some(project) = &args.project {
+        Some(get_project_id(&state.pool, project).await?)
+    } else {
+        None
+    };
+    let creator = ctx
+        .map(|c| c.actor_id.clone())
+        .unwrap_or(get_actor_id(&state.pool, "system").await?);
+    let now = now()?;
+    let mut tx = state.pool.begin().await?;
+    let existing: Option<String> = if let Some(project_id) = &project_id {
+        sqlx::query_scalar(
+            "SELECT membership_id FROM memberships WHERE actor_id = ?1 AND workspace_id = ?2 AND project_id = ?3",
+        )
+        .bind(&actor_id)
+        .bind(&workspace_id)
+        .bind(project_id)
+        .fetch_optional(&mut *tx)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT membership_id FROM memberships WHERE actor_id = ?1 AND workspace_id = ?2 AND project_id IS NULL",
+        )
+        .bind(&actor_id)
+        .bind(&workspace_id)
+        .fetch_optional(&mut *tx)
+        .await?
+    };
+    let (membership_id, action) = if let Some(membership_id) = existing {
+        sqlx::query("UPDATE memberships SET role = ?1, metadata_json = metadata_json WHERE membership_id = ?2")
+            .bind(&args.role)
+            .bind(&membership_id)
+            .execute(&mut *tx)
+            .await?;
+        (membership_id, "membership.updated")
+    } else {
+        let membership_id = new_id();
+        sqlx::query("INSERT INTO memberships (membership_id, actor_id, workspace_id, project_id, role, created_at, created_by_actor_id, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '{}')")
+            .bind(&membership_id)
+            .bind(&actor_id)
+            .bind(&workspace_id)
+            .bind(&project_id)
+            .bind(&args.role)
+            .bind(&now)
+            .bind(&creator)
+            .execute(&mut *tx)
+            .await?;
+        (membership_id, "membership.created")
+    };
+    record_event_tx(
+        &mut tx,
+        &workspace_id,
+        project_id.as_deref(),
+        "membership",
+        &membership_id,
+        None,
+        &creator,
+        action,
+        json!({"actor": args.handle, "role": args.role, "project": args.project}),
+        ctx.map(|c| c.request_id.as_str()),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(json!({
+        "id": membership_id,
+        "actor": args.handle,
+        "role": args.role,
+        "project": args.project,
+    }))
+}
+
+fn actor_from_row(row: SqliteRow) -> Result<ActorView> {
+    Ok(ActorView {
+        id: row.try_get("actor_id")?,
+        kind: row.try_get("kind")?,
+        handle: row.try_get("handle")?,
+        display_name: row.try_get("display_name")?,
+        status: row.try_get("status")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        metadata: parse_json(row.try_get::<String, _>("metadata_json")?)?,
+    })
+}
+
+async fn create_token(state: &AppState, args: &TokenCreateArgs) -> Result<CreatedToken> {
+    if args.scopes.is_empty() {
+        return Err(anyhow!("at least one --scope is required"));
+    }
+    for scope in &args.scopes {
+        validate_scope(scope)?;
+    }
+    let actor_row =
+        sqlx::query("SELECT actor_id, handle, display_name, status FROM actors WHERE handle = ?1")
+            .bind(&args.actor)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| anyhow!("actor not found: {}", args.actor))?;
+    let status: String = actor_row.try_get("status")?;
+    if status != "active" {
+        return Err(anyhow!("actor is disabled: {}", args.actor));
+    }
+    for project in &args.projects {
+        validate_project_key(project)?;
+        get_project_id(&state.pool, project).await?;
+    }
+    let actor_id: String = actor_row.try_get("actor_id")?;
+    let actor = ActorLite {
+        handle: actor_row.try_get("handle")?,
+        display_name: actor_row.try_get("display_name")?,
+    };
+    let token_id = new_id();
+    let raw = new_token();
+    let hash = token_hash(&state.secret, &raw)?;
+    let now = now()?;
+    let expires_at = parse_expires(args.expires_in.as_deref())?;
+    let workspace_id = get_workspace_id(&state.pool).await?;
+    let system_id = get_actor_id(&state.pool, "system").await?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("INSERT INTO tokens (token_id, actor_id, name, token_hash, scopes_json, project_allowlist_json, created_at, expires_at, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '{}')")
+        .bind(&token_id)
+        .bind(&actor_id)
+        .bind(&args.name)
+        .bind(&hash)
+        .bind(serde_json::to_string(&args.scopes)?)
+        .bind(serde_json::to_string(&args.projects)?)
+        .bind(&now)
+        .bind(&expires_at)
+        .execute(&mut *tx)
+        .await?;
+    record_event_tx(
+        &mut tx,
+        &workspace_id,
+        None,
+        "token",
+        &token_id,
+        None,
+        &system_id,
+        "token.created",
+        json!({"actor": args.actor, "scopes": args.scopes, "projects": args.projects}),
+        None,
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    let summary = get_token_summary(&state.pool, &token_id).await?;
+    Ok(CreatedToken {
+        token: raw,
+        token_summary: summary,
+        actor,
+    })
+}
+
+async fn list_tokens(pool: &SqlitePool) -> Result<Vec<TokenSummary>> {
+    let rows = sqlx::query("SELECT token_id FROM tokens ORDER BY created_at DESC")
+        .fetch_all(pool)
+        .await?;
+    let mut out = Vec::new();
+    for row in rows {
+        let token_id: String = row.try_get("token_id")?;
+        out.push(get_token_summary(pool, &token_id).await?);
+    }
+    Ok(out)
+}
+
+async fn revoke_token(state: &AppState, token_id: &str) -> Result<TokenSummary> {
+    let now = now()?;
+    let workspace_id = get_workspace_id(&state.pool).await?;
+    let system_id = get_actor_id(&state.pool, "system").await?;
+    let mut tx = state.pool.begin().await?;
+    let result = sqlx::query("UPDATE tokens SET revoked_at = ?1 WHERE token_id = ?2")
+        .bind(&now)
+        .bind(token_id)
+        .execute(&mut *tx)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(anyhow!("token not found: {token_id}"));
+    }
+    record_event_tx(
+        &mut tx,
+        &workspace_id,
+        None,
+        "token",
+        token_id,
+        None,
+        &system_id,
+        "token.revoked",
+        json!({"token_id": token_id}),
+        None,
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    get_token_summary(&state.pool, token_id).await
+}
+
+async fn get_token_summary(pool: &SqlitePool, token_id: &str) -> Result<TokenSummary> {
+    let row = sqlx::query(
+        "SELECT t.*, a.handle, a.display_name FROM tokens t JOIN actors a ON a.actor_id = t.actor_id WHERE t.token_id = ?1",
+    )
+    .bind(token_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(TokenSummary {
+        id: row.try_get("token_id")?,
+        actor: ActorLite {
+            handle: row.try_get("handle")?,
+            display_name: row.try_get("display_name")?,
+        },
+        name: row.try_get("name")?,
+        scopes: parse_json(row.try_get::<String, _>("scopes_json")?)?,
+        project_allowlist: parse_json(row.try_get::<String, _>("project_allowlist_json")?)?,
+        created_at: row.try_get("created_at")?,
+        expires_at: row.try_get("expires_at")?,
+        last_used_at: row.try_get("last_used_at")?,
+        revoked_at: row.try_get("revoked_at")?,
+    })
+}
+
+async fn require_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+    required_scope: &str,
+) -> std::result::Result<AuthContext, IssueTrackerError> {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or(IssueTrackerError::Unauthorized)?;
+    let token = auth
+        .strip_prefix("Bearer ")
+        .ok_or(IssueTrackerError::Unauthorized)?;
+    let ctx = resolve_token(state, token).await?;
+    ensure_scope(&ctx, required_scope)?;
+    tracing::debug!(
+        request.id = %ctx.request_id,
+        actor.handle = %ctx.actor_handle,
+        actor.kind = %ctx.actor_kind,
+        identity.id = ?ctx.identity_id,
+        external = %ctx.external,
+        "authorized request"
+    );
+    Ok(ctx)
+}
+
+async fn resolve_token(
+    state: &AppState,
+    raw: &str,
+) -> std::result::Result<AuthContext, IssueTrackerError> {
+    let hash = token_hash(&state.secret, raw).map_err(|_| IssueTrackerError::Unauthorized)?;
+    let row = sqlx::query(
+        "SELECT t.token_id, t.scopes_json, t.project_allowlist_json, t.expires_at, t.revoked_at, a.actor_id, a.kind, a.handle, a.status FROM tokens t JOIN actors a ON a.actor_id = t.actor_id WHERE t.token_hash = ?1",
+    )
+    .bind(&hash)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or(IssueTrackerError::Unauthorized)?;
+    let actor_status: String = row.try_get("status")?;
+    if actor_status != "active" {
+        return Err(IssueTrackerError::Forbidden {
+            required: "active actor".to_string(),
+        });
+    }
+    let revoked_at: Option<String> = row.try_get("revoked_at")?;
+    if revoked_at.is_some() {
+        return Err(IssueTrackerError::Unauthorized);
+    }
+    let expires_at: Option<String> = row.try_get("expires_at")?;
+    if let Some(expires_at) = expires_at {
+        let expires = OffsetDateTime::parse(&expires_at, &Rfc3339)
+            .map_err(|_| IssueTrackerError::Unauthorized)?;
+        if expires < OffsetDateTime::now_utc() {
+            return Err(IssueTrackerError::Unauthorized);
+        }
+    }
+    let token_id: String = row.try_get("token_id")?;
+    sqlx::query("UPDATE tokens SET last_used_at = ?1 WHERE token_id = ?2")
+        .bind(now().map_err(|err| IssueTrackerError::Storage {
+            message: err.to_string(),
+        })?)
+        .bind(&token_id)
+        .execute(&state.pool)
+        .await?;
+    let kind: String = row.try_get("kind")?;
+    Ok(AuthContext {
+        request_id: new_id(),
+        actor_id: row.try_get("actor_id")?,
+        actor_handle: row.try_get("handle")?,
+        actor_kind: <ActorKind as FromStr>::from_str(&kind).map_err(|err| {
+            IssueTrackerError::Storage {
+                message: err.to_string(),
+            }
+        })?,
+        identity_id: Some(token_id),
+        scopes: parse_json::<Vec<String>>(row.try_get("scopes_json")?)
+            .map_err(|err| IssueTrackerError::Storage {
+                message: err.to_string(),
+            })?
+            .into_iter()
+            .collect(),
+        project_allowlist: parse_json::<Vec<String>>(row.try_get("project_allowlist_json")?)
+            .map_err(|err| IssueTrackerError::Storage {
+                message: err.to_string(),
+            })?
+            .into_iter()
+            .collect(),
+        external: json!({}),
+    })
+}
+
+fn ensure_scope(ctx: &AuthContext, required: &str) -> std::result::Result<(), IssueTrackerError> {
+    if ctx.scopes.contains("admin:all") || ctx.scopes.contains(required) {
+        return Ok(());
+    }
+    if required == "label:read" && ctx.scopes.contains("issue:read") {
+        return Ok(());
+    }
+    if required == "project:read" && ctx.scopes.contains("issue:read") {
+        return Ok(());
+    }
+    Err(IssueTrackerError::Forbidden {
+        required: required.to_string(),
+    })
+}
+
+fn ensure_project_allowed(
+    ctx: &AuthContext,
+    project_key: &str,
+) -> std::result::Result<(), IssueTrackerError> {
+    if ctx.project_allowlist.is_empty() || ctx.project_allowlist.contains(project_key) {
+        Ok(())
+    } else {
+        Err(IssueTrackerError::Forbidden {
+            required: format!("project:{project_key}"),
+        })
+    }
+}
+
+async fn authorize(
+    pool: &SqlitePool,
+    ctx: &AuthContext,
+    action: Action,
+    project_id: Option<&str>,
+    project_key: Option<&str>,
+) -> std::result::Result<(), IssueTrackerError> {
+    ensure_scope(ctx, action.scope())?;
+    if let Some(project_key) = project_key {
+        ensure_project_allowed(ctx, project_key)?;
+    }
+    if matches!(
+        (ctx.actor_kind, action),
+        (
+            ActorKind::Agent,
+            Action::ActorManage | Action::ConfigWrite | Action::ProjectManage
+        )
+    ) {
+        return Err(IssueTrackerError::Forbidden {
+            required: format!("agent policy denies {}", action.scope()),
+        });
+    }
+    let role = effective_role(pool, &ctx.actor_id, project_id).await?;
+    if role_allows(role.as_deref(), action) {
+        Ok(())
+    } else {
+        Err(IssueTrackerError::Forbidden {
+            required: format!("role for {}", action.scope()),
+        })
+    }
+}
+
+async fn effective_role(
+    pool: &SqlitePool,
+    actor_id: &str,
+    project_id: Option<&str>,
+) -> std::result::Result<Option<String>, IssueTrackerError> {
+    if let Some(project_id) = project_id {
+        if let Some(role) = sqlx::query_scalar::<_, String>(
+            "SELECT role FROM memberships WHERE actor_id = ?1 AND project_id = ?2",
+        )
+        .bind(actor_id)
+        .bind(project_id)
+        .fetch_optional(pool)
+        .await?
+        {
+            return Ok(Some(role));
+        }
+    }
+    Ok(sqlx::query_scalar::<_, String>(
+        "SELECT role FROM memberships WHERE actor_id = ?1 AND project_id IS NULL",
+    )
+    .bind(actor_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+fn role_allows(role: Option<&str>, action: Action) -> bool {
+    let Some(role) = role else {
+        return false;
+    };
+    if role == "owner" {
+        return true;
+    }
+    match role {
+        "admin" => !matches!(action, Action::ActorManage),
+        "member" => matches!(
+            action,
+            Action::IssueRead
+                | Action::IssueCreate
+                | Action::IssueUpdate
+                | Action::IssueComment
+                | Action::IssueStatus
+                | Action::IssueAssign
+                | Action::IssueLink
+                | Action::TokenManage
+                | Action::ExportRun
+                | Action::EventRead
+                | Action::ExternalWrite
+        ),
+        "viewer" => matches!(
+            action,
+            Action::IssueRead | Action::ExportRun | Action::EventRead
+        ),
+        "maintainer" => matches!(
+            action,
+            Action::IssueRead
+                | Action::IssueCreate
+                | Action::IssueUpdate
+                | Action::IssueComment
+                | Action::IssueStatus
+                | Action::IssueAssign
+                | Action::IssueLink
+                | Action::IssueArchive
+                | Action::LabelManage
+                | Action::ExternalWrite
+                | Action::EventRead
+        ),
+        "contributor" => matches!(
+            action,
+            Action::IssueRead
+                | Action::IssueCreate
+                | Action::IssueUpdate
+                | Action::IssueComment
+                | Action::IssueStatus
+                | Action::IssueLink
+                | Action::ExternalWrite
+        ),
+        "commenter" => matches!(action, Action::IssueRead | Action::IssueComment),
+        _ => false,
+    }
+}
+
+async fn create_project(
+    state: &AppState,
+    ctx: &AuthContext,
+    input: CreateProjectInput,
+) -> Result<ProjectView> {
+    authorize(&state.pool, ctx, Action::ProjectManage, None, None)
+        .await
+        .map_err(anyhow_from_tracker)?;
+    validate_project_key(&input.key)?;
+    let workspace_id = get_workspace_id(&state.pool).await?;
+    let project_id = new_id();
+    let now = now()?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("INSERT INTO projects (project_id, workspace_id, key, name, status, next_issue_number, created_at, updated_at, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6, ?7)")
+        .bind(&project_id)
+        .bind(&workspace_id)
+        .bind(&input.key)
+        .bind(&input.name)
+        .bind(&input.status)
+        .bind(&now)
+        .bind(json_string(&input.metadata)?)
+        .execute(&mut *tx)
+        .await?;
+    record_event_tx(
+        &mut tx,
+        &workspace_id,
+        Some(&project_id),
+        "project",
+        &project_id,
+        None,
+        &ctx.actor_id,
+        "project.created",
+        json!({"key": input.key, "name": input.name}),
+        Some(&ctx.request_id),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    get_project_view(&state.pool, &input.key).await
+}
+
+async fn update_project(
+    state: &AppState,
+    ctx: &AuthContext,
+    key: &str,
+    input: UpdateProjectInput,
+) -> Result<ProjectView> {
+    let current = project_lookup(&state.pool, key).await?;
+    authorize(
+        &state.pool,
+        ctx,
+        Action::ProjectManage,
+        Some(&current.project_id),
+        Some(&current.key),
+    )
+    .await
+    .map_err(anyhow_from_tracker)?;
+    let row = sqlx::query("SELECT * FROM projects WHERE project_id = ?1")
+        .bind(&current.project_id)
+        .fetch_one(&state.pool)
+        .await?;
+    let old_name: String = row.try_get("name")?;
+    let old_status: String = row.try_get("status")?;
+    let old_metadata: String = row.try_get("metadata_json")?;
+    let name = input.name.unwrap_or(old_name.clone());
+    let status = input.status.unwrap_or(old_status.clone());
+    let metadata = input
+        .metadata
+        .map(|v| json_string(&v))
+        .transpose()?
+        .unwrap_or(old_metadata);
+    let now = now()?;
+    let workspace_id = get_workspace_id(&state.pool).await?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("UPDATE projects SET name = ?1, status = ?2, metadata_json = ?3, updated_at = ?4 WHERE project_id = ?5")
+        .bind(&name)
+        .bind(&status)
+        .bind(&metadata)
+        .bind(&now)
+        .bind(&current.project_id)
+        .execute(&mut *tx)
+        .await?;
+    record_event_tx(&mut tx, &workspace_id, Some(&current.project_id), "project", &current.project_id, None, &ctx.actor_id, if status == "archived" { "project.archived" } else { "project.updated" }, json!({"changes": {"name": {"from": old_name, "to": name}, "status": {"from": old_status, "to": status}}}), Some(&ctx.request_id), None).await?;
+    tx.commit().await?;
+    get_project_view(&state.pool, key).await
+}
+
+async fn validate_create_issue_input(
+    state: &AppState,
+    ctx: &AuthContext,
+    input: &CreateIssueInput,
+) -> Result<()> {
+    if input.title.trim().is_empty() {
+        return Err(anyhow!("title is required"));
+    }
+    if input.body.len() > 1024 * 1024 {
+        return Err(anyhow!("issue.body exceeds 1 MiB"));
+    }
+    let project_key = input
+        .project
+        .clone()
+        .unwrap_or_else(|| state.config.defaults.project.clone());
+    validate_project_key(&project_key)?;
+    ensure_project_allowed(ctx, &project_key).map_err(anyhow_from_tracker)?;
+    if !state
+        .config
+        .statuses
+        .contains_key(&state.config.defaults.status)
+    {
+        return Err(anyhow!("default status is invalid"));
+    }
+    if let Some(priority) = &input.priority {
+        validate_priority(state, priority)?;
+    }
+    if input.labels.len() > 50 {
+        return Err(anyhow!("labels per issue exceeds 50"));
+    }
+    for label in &input.labels {
+        validate_label_name(label)?;
+    }
+    json_string(&input.metadata)?;
+    validate_external(&input.external)?;
+    let project = project_lookup(&state.pool, &project_key).await?;
+    authorize(
+        &state.pool,
+        ctx,
+        Action::IssueCreate,
+        Some(&project.project_id),
+        Some(&project.key),
+    )
+    .await
+    .map_err(anyhow_from_tracker)?;
+    if let Some(handle) = &input.assignee {
+        get_active_actor_id(&state.pool, handle).await?;
+    }
+    Ok(())
+}
+
+async fn create_issue(
+    state: &AppState,
+    ctx: &AuthContext,
+    input: CreateIssueInput,
+) -> Result<IssueView> {
+    validate_create_issue_input(state, ctx, &input).await?;
+    if input.title.trim().is_empty() {
+        return Err(anyhow!("title is required"));
+    }
+    if input.body.len() > 1024 * 1024 {
+        return Err(anyhow!("issue.body exceeds 1 MiB"));
+    }
+    let project_key = input
+        .project
+        .clone()
+        .unwrap_or_else(|| state.config.defaults.project.clone());
+    validate_project_key(&project_key)?;
+    ensure_project_allowed(ctx, &project_key).map_err(anyhow_from_tracker)?;
+    if !state
+        .config
+        .statuses
+        .contains_key(&state.config.defaults.status)
+    {
+        return Err(anyhow!("default status is invalid"));
+    }
+    if let Some(priority) = &input.priority {
+        validate_priority(state, priority)?;
+    }
+    if input.labels.len() > 50 {
+        return Err(anyhow!("labels per issue exceeds 50"));
+    }
+    validate_external(&input.external)?;
+    let project = project_lookup(&state.pool, &project_key).await?;
+    authorize(
+        &state.pool,
+        ctx,
+        Action::IssueCreate,
+        Some(&project.project_id),
+        Some(&project.key),
+    )
+    .await
+    .map_err(anyhow_from_tracker)?;
+    let assignee_id = if let Some(handle) = &input.assignee {
+        Some(get_active_actor_id(&state.pool, handle).await?)
+    } else {
+        None
+    };
+    let workspace_id = get_workspace_id(&state.pool).await?;
+    let issue_id = new_id();
+    let now = now()?;
+    let mut tx = state.pool.begin().await?;
+    let number: i64 = sqlx::query_scalar(
+        "UPDATE projects
+         SET next_issue_number = next_issue_number + 1, updated_at = ?1
+         WHERE project_id = ?2
+         RETURNING next_issue_number - 1",
+    )
+    .bind(&now)
+    .bind(&project.project_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let key = format!("{}-{}", project.key, number);
+    sqlx::query("INSERT INTO issues (issue_id, project_id, number, key, title, body, status, priority, assignee_actor_id, reporter_actor_id, created_at, updated_at, metadata_json, external_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13)")
+        .bind(&issue_id)
+        .bind(&project.project_id)
+        .bind(number)
+        .bind(&key)
+        .bind(&input.title)
+        .bind(&input.body)
+        .bind(&state.config.defaults.status)
+        .bind(&input.priority)
+        .bind(&assignee_id)
+        .bind(&ctx.actor_id)
+        .bind(&now)
+        .bind(json_string(&input.metadata)?)
+        .bind(json_string(&input.external)?)
+        .execute(&mut *tx)
+        .await?;
+    for label in &input.labels {
+        let label_id = ensure_label_tx(&mut tx, &workspace_id, label).await?;
+        sqlx::query("INSERT OR IGNORE INTO issue_labels (issue_id, label_id, created_at, created_by_actor_id) VALUES (?1, ?2, ?3, ?4)")
+            .bind(&issue_id)
+            .bind(label_id)
+            .bind(&now)
+            .bind(&ctx.actor_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    record_event_tx(&mut tx, &workspace_id, Some(&project.project_id), "issue", &issue_id, Some(&issue_id), &ctx.actor_id, "issue.created", json!({"key": key, "title": input.title, "status": state.config.defaults.status, "priority": input.priority}), Some(&ctx.request_id), Some(&input.external)).await?;
+    update_search_tx(&mut tx, &issue_id).await?;
+    tx.commit().await?;
+    get_issue_view(&state.pool, &key, ctx).await
+}
+
+async fn update_issue(
+    state: &AppState,
+    ctx: &AuthContext,
+    key: &str,
+    input: UpdateIssueInput,
+) -> Result<IssueView> {
+    update_issue_with_action(state, ctx, key, input, Action::IssueUpdate).await
+}
+
+async fn update_issue_with_action(
+    state: &AppState,
+    ctx: &AuthContext,
+    key: &str,
+    input: UpdateIssueInput,
+    action: Action,
+) -> Result<IssueView> {
+    let issue = issue_lookup(&state.pool, key).await?;
+    ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
+    authorize(
+        &state.pool,
+        ctx,
+        action,
+        Some(&issue.project_id),
+        Some(&issue.project_key),
+    )
+    .await
+    .map_err(anyhow_from_tracker)?;
+    let row = sqlx::query("SELECT * FROM issues WHERE issue_id = ?1")
+        .bind(&issue.issue_id)
+        .fetch_one(&state.pool)
+        .await?;
+    let old_title: String = row.try_get("title")?;
+    let old_body: String = row.try_get("body")?;
+    let old_priority: Option<String> = row.try_get("priority")?;
+    let old_assignee: Option<String> = row.try_get("assignee_actor_id")?;
+    let title = input.title.unwrap_or(old_title.clone());
+    if title.trim().is_empty() {
+        return Err(anyhow!("title is required"));
+    }
+    let body = input.body.unwrap_or(old_body.clone());
+    if body.len() > 1024 * 1024 {
+        return Err(anyhow!("issue.body exceeds 1 MiB"));
+    }
+    let priority = input.priority.unwrap_or(old_priority.clone());
+    if let Some(priority) = &priority {
+        validate_priority(state, priority)?;
+    }
+    let assignee = match input.assignee {
+        Some(Some(handle)) => Some(get_active_actor_id(&state.pool, &handle).await?),
+        Some(None) => None,
+        None => old_assignee.clone(),
+    };
+    let metadata = if let Some(metadata) = input.metadata {
+        json_string(&metadata)?
+    } else {
+        row.try_get("metadata_json")?
+    };
+    let now = now()?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("UPDATE issues SET title = ?1, body = ?2, priority = ?3, assignee_actor_id = ?4, metadata_json = ?5, updated_at = ?6 WHERE issue_id = ?7")
+        .bind(&title)
+        .bind(&body)
+        .bind(&priority)
+        .bind(&assignee)
+        .bind(&metadata)
+        .bind(&now)
+        .bind(&issue.issue_id)
+        .execute(&mut *tx)
+        .await?;
+    record_event_tx(&mut tx, &issue.workspace_id, Some(&issue.project_id), "issue", &issue.issue_id, Some(&issue.issue_id), &ctx.actor_id, "issue.updated", json!({"changes": {"title": {"from": old_title, "to": title}, "priority": {"from": old_priority, "to": priority}, "assignee_actor_id": {"from": old_assignee, "to": assignee}}}), Some(&ctx.request_id), None).await?;
+    update_search_tx(&mut tx, &issue.issue_id).await?;
+    tx.commit().await?;
+    get_issue_view(&state.pool, key, ctx).await
+}
+
+async fn change_status(
+    state: &AppState,
+    ctx: &AuthContext,
+    key: &str,
+    input: StatusInput,
+) -> Result<IssueView> {
+    let issue = issue_lookup(&state.pool, key).await?;
+    ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
+    authorize(
+        &state.pool,
+        ctx,
+        Action::IssueStatus,
+        Some(&issue.project_id),
+        Some(&issue.project_key),
+    )
+    .await
+    .map_err(anyhow_from_tracker)?;
+    let status_cfg = state
+        .config
+        .statuses
+        .get(&input.status)
+        .ok_or_else(|| anyhow!("invalid status: {}", input.status))?;
+    let closed_at = if status_cfg.closed {
+        Some(now()?)
+    } else {
+        None
+    };
+    let now = now()?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query(
+        "UPDATE issues SET status = ?1, closed_at = ?2, updated_at = ?3 WHERE issue_id = ?4",
+    )
+    .bind(&input.status)
+    .bind(&closed_at)
+    .bind(&now)
+    .bind(&issue.issue_id)
+    .execute(&mut *tx)
+    .await?;
+    record_event_tx(
+        &mut tx,
+        &issue.workspace_id,
+        Some(&issue.project_id),
+        "issue",
+        &issue.issue_id,
+        Some(&issue.issue_id),
+        &ctx.actor_id,
+        "issue.status_changed",
+        json!({"from": issue.status, "to": input.status, "reason": input.reason}),
+        Some(&ctx.request_id),
+        None,
+    )
+    .await?;
+    update_search_tx(&mut tx, &issue.issue_id).await?;
+    tx.commit().await?;
+    get_issue_view(&state.pool, key, ctx).await
+}
+
+async fn assign_issue(
+    state: &AppState,
+    ctx: &AuthContext,
+    key: &str,
+    input: AssignInput,
+) -> Result<IssueView> {
+    update_issue_with_action(
+        state,
+        ctx,
+        key,
+        UpdateIssueInput {
+            title: None,
+            body: None,
+            priority: None,
+            assignee: Some(input.assignee),
+            metadata: None,
+        },
+        Action::IssueAssign,
+    )
+    .await
+}
+
+async fn archive_issue(state: &AppState, ctx: &AuthContext, key: &str) -> Result<IssueView> {
+    let issue = issue_lookup(&state.pool, key).await?;
+    ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
+    authorize(
+        &state.pool,
+        ctx,
+        Action::IssueArchive,
+        Some(&issue.project_id),
+        Some(&issue.project_key),
+    )
+    .await
+    .map_err(anyhow_from_tracker)?;
+    let now = now()?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("UPDATE issues SET archived_at = ?1, updated_at = ?1 WHERE issue_id = ?2")
+        .bind(&now)
+        .bind(&issue.issue_id)
+        .execute(&mut *tx)
+        .await?;
+    record_event_tx(
+        &mut tx,
+        &issue.workspace_id,
+        Some(&issue.project_id),
+        "issue",
+        &issue.issue_id,
+        Some(&issue.issue_id),
+        &ctx.actor_id,
+        "issue.archived",
+        json!({"key": key}),
+        Some(&ctx.request_id),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    get_issue_view(&state.pool, key, ctx).await
+}
+
+async fn add_comment(
+    state: &AppState,
+    ctx: &AuthContext,
+    key: &str,
+    input: CommentInput,
+) -> Result<CommentView> {
+    if input.body.trim().is_empty() {
+        return Err(anyhow!("comment body is required"));
+    }
+    if input.body.len() > 1024 * 1024 {
+        return Err(anyhow!("comment.body exceeds 1 MiB"));
+    }
+    let issue = issue_lookup(&state.pool, key).await?;
+    ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
+    authorize(
+        &state.pool,
+        ctx,
+        Action::IssueComment,
+        Some(&issue.project_id),
+        Some(&issue.project_key),
+    )
+    .await
+    .map_err(anyhow_from_tracker)?;
+    let comment_id = new_id();
+    let now = now()?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("INSERT INTO comments (comment_id, issue_id, author_actor_id, body, created_at, metadata_json, external_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+        .bind(&comment_id)
+        .bind(&issue.issue_id)
+        .bind(&ctx.actor_id)
+        .bind(&input.body)
+        .bind(&now)
+        .bind(json_string(&input.metadata)?)
+        .bind(json_string(&input.external)?)
+        .execute(&mut *tx)
+        .await?;
+    record_event_tx(
+        &mut tx,
+        &issue.workspace_id,
+        Some(&issue.project_id),
+        "comment",
+        &comment_id,
+        Some(&issue.issue_id),
+        &ctx.actor_id,
+        "comment.created",
+        json!({"issue": key, "body_len": input.body.len()}),
+        Some(&ctx.request_id),
+        Some(&input.external),
+    )
+    .await?;
+    tx.commit().await?;
+    get_comment_view(&state.pool, &comment_id).await
+}
+
+async fn list_comments(
+    state: &AppState,
+    ctx: &AuthContext,
+    key: &str,
+    query: &ListQuery,
+) -> Result<Page<CommentView>> {
+    let issue = issue_lookup(&state.pool, key).await?;
+    ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
+    authorize(
+        &state.pool,
+        ctx,
+        Action::IssueRead,
+        Some(&issue.project_id),
+        Some(&issue.project_key),
+    )
+    .await
+    .map_err(anyhow_from_tracker)?;
+    let (limit, offset) = page_params(query)?;
+    let archived = query.archived.unwrap_or(false);
+    let sql = if archived {
+        "SELECT comment_id FROM comments WHERE issue_id = ?1 ORDER BY created_at ASC LIMIT ?2 OFFSET ?3"
+    } else {
+        "SELECT comment_id FROM comments WHERE issue_id = ?1 AND archived_at IS NULL ORDER BY created_at ASC LIMIT ?2 OFFSET ?3"
+    };
+    let rows = sqlx::query(sql)
+        .bind(&issue.issue_id)
+        .bind(limit + 1)
+        .bind(offset)
+        .fetch_all(&state.pool)
+        .await?;
+    let (rows, next_cursor) = trim_page(rows, limit, offset);
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(get_comment_view(&state.pool, &row.try_get::<String, _>("comment_id")?).await?);
+    }
+    Ok(Page { items, next_cursor })
+}
+
+async fn update_comment(
+    state: &AppState,
+    ctx: &AuthContext,
+    comment_id: &str,
+    input: UpdateCommentInput,
+) -> Result<CommentView> {
+    if input.body.trim().is_empty() {
+        return Err(anyhow!("comment body is required"));
+    }
+    if input.body.len() > 1024 * 1024 {
+        return Err(anyhow!("comment.body exceeds 1 MiB"));
+    }
+    let row = sqlx::query("SELECT c.issue_id, i.project_id, p.workspace_id, p.key project_key FROM comments c JOIN issues i ON i.issue_id = c.issue_id JOIN projects p ON p.project_id = i.project_id WHERE c.comment_id = ?1")
+        .bind(comment_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| anyhow!("comment not found: {comment_id}"))?;
+    let issue_id: String = row.try_get("issue_id")?;
+    let project_id: String = row.try_get("project_id")?;
+    let workspace_id: String = row.try_get("workspace_id")?;
+    let project_key: String = row.try_get("project_key")?;
+    ensure_project_allowed(ctx, &project_key).map_err(anyhow_from_tracker)?;
+    authorize(
+        &state.pool,
+        ctx,
+        Action::IssueComment,
+        Some(&project_id),
+        Some(&project_key),
+    )
+    .await
+    .map_err(anyhow_from_tracker)?;
+    let now = now()?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("UPDATE comments SET body = ?1, updated_at = ?2 WHERE comment_id = ?3")
+        .bind(&input.body)
+        .bind(&now)
+        .bind(comment_id)
+        .execute(&mut *tx)
+        .await?;
+    record_event_tx(
+        &mut tx,
+        &workspace_id,
+        Some(&project_id),
+        "comment",
+        comment_id,
+        Some(&issue_id),
+        &ctx.actor_id,
+        "comment.updated",
+        json!({"body_len": input.body.len()}),
+        Some(&ctx.request_id),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    get_comment_view(&state.pool, comment_id).await
+}
+
+async fn archive_comment(
+    state: &AppState,
+    ctx: &AuthContext,
+    comment_id: &str,
+) -> Result<CommentView> {
+    let row = sqlx::query("SELECT c.issue_id, i.project_id, p.workspace_id, p.key project_key FROM comments c JOIN issues i ON i.issue_id = c.issue_id JOIN projects p ON p.project_id = i.project_id WHERE c.comment_id = ?1")
+        .bind(comment_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| anyhow!("comment not found: {comment_id}"))?;
+    let issue_id: String = row.try_get("issue_id")?;
+    let project_id: String = row.try_get("project_id")?;
+    let workspace_id: String = row.try_get("workspace_id")?;
+    let project_key: String = row.try_get("project_key")?;
+    ensure_project_allowed(ctx, &project_key).map_err(anyhow_from_tracker)?;
+    authorize(
+        &state.pool,
+        ctx,
+        Action::IssueComment,
+        Some(&project_id),
+        Some(&project_key),
+    )
+    .await
+    .map_err(anyhow_from_tracker)?;
+    let now = now()?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("UPDATE comments SET archived_at = ?1, updated_at = ?1 WHERE comment_id = ?2")
+        .bind(&now)
+        .bind(comment_id)
+        .execute(&mut *tx)
+        .await?;
+    record_event_tx(
+        &mut tx,
+        &workspace_id,
+        Some(&project_id),
+        "comment",
+        comment_id,
+        Some(&issue_id),
+        &ctx.actor_id,
+        "comment.archived",
+        json!({"comment_id": comment_id}),
+        Some(&ctx.request_id),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    get_comment_view(&state.pool, comment_id).await
+}
+
+async fn set_external_refs(
+    state: &AppState,
+    ctx: &AuthContext,
+    key: &str,
+    external: Value,
+) -> Result<IssueView> {
+    validate_external(&external)?;
+    let issue = issue_lookup(&state.pool, key).await?;
+    ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
+    authorize(
+        &state.pool,
+        ctx,
+        Action::ExternalWrite,
+        Some(&issue.project_id),
+        Some(&issue.project_key),
+    )
+    .await
+    .map_err(anyhow_from_tracker)?;
+    let old: String = sqlx::query_scalar("SELECT external_json FROM issues WHERE issue_id = ?1")
+        .bind(&issue.issue_id)
+        .fetch_one(&state.pool)
+        .await?;
+    let now = now()?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("UPDATE issues SET external_json = ?1, updated_at = ?2 WHERE issue_id = ?3")
+        .bind(json_string(&external)?)
+        .bind(&now)
+        .bind(&issue.issue_id)
+        .execute(&mut *tx)
+        .await?;
+    record_event_tx(
+        &mut tx,
+        &issue.workspace_id,
+        Some(&issue.project_id),
+        "issue",
+        &issue.issue_id,
+        Some(&issue.issue_id),
+        &ctx.actor_id,
+        "issue.external_updated",
+        json!({"from": parse_json::<Value>(old)?, "to": external}),
+        Some(&ctx.request_id),
+        Some(&external),
+    )
+    .await?;
+    tx.commit().await?;
+    get_issue_view(&state.pool, key, ctx).await
+}
+
+async fn create_label(state: &AppState, ctx: &AuthContext, input: LabelInput) -> Result<LabelView> {
+    authorize(&state.pool, ctx, Action::LabelManage, None, None)
+        .await
+        .map_err(anyhow_from_tracker)?;
+    validate_label_name(&input.name)?;
+    let workspace_id = get_workspace_id(&state.pool).await?;
+    let label_id = new_id();
+    let now = now()?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("INSERT INTO labels (label_id, workspace_id, name, color, description, created_at, updated_at, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, '{}')")
+        .bind(&label_id)
+        .bind(&workspace_id)
+        .bind(&input.name)
+        .bind(&input.color)
+        .bind(&input.description)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    record_event_tx(
+        &mut tx,
+        &workspace_id,
+        None,
+        "label",
+        &label_id,
+        None,
+        &ctx.actor_id,
+        "label.created",
+        json!({"name": input.name}),
+        Some(&ctx.request_id),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    get_label_view(&state.pool, &input.name).await
+}
+
+async fn add_label_to_issue(
+    state: &AppState,
+    ctx: &AuthContext,
+    key: &str,
+    label: &str,
+) -> Result<IssueView> {
+    let issue = issue_lookup(&state.pool, key).await?;
+    ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
+    authorize(
+        &state.pool,
+        ctx,
+        Action::IssueUpdate,
+        Some(&issue.project_id),
+        Some(&issue.project_key),
+    )
+    .await
+    .map_err(anyhow_from_tracker)?;
+    let now = now()?;
+    let mut tx = state.pool.begin().await?;
+    let label_id = ensure_label_tx(&mut tx, &issue.workspace_id, label).await?;
+    sqlx::query("INSERT OR IGNORE INTO issue_labels (issue_id, label_id, created_at, created_by_actor_id) VALUES (?1, ?2, ?3, ?4)")
+        .bind(&issue.issue_id)
+        .bind(&label_id)
+        .bind(&now)
+        .bind(&ctx.actor_id)
+        .execute(&mut *tx)
+        .await?;
+    record_event_tx(
+        &mut tx,
+        &issue.workspace_id,
+        Some(&issue.project_id),
+        "issue",
+        &issue.issue_id,
+        Some(&issue.issue_id),
+        &ctx.actor_id,
+        "issue.labeled",
+        json!({"label": label}),
+        Some(&ctx.request_id),
+        None,
+    )
+    .await?;
+    update_search_tx(&mut tx, &issue.issue_id).await?;
+    tx.commit().await?;
+    get_issue_view(&state.pool, key, ctx).await
+}
+
+async fn remove_label_from_issue(
+    state: &AppState,
+    ctx: &AuthContext,
+    key: &str,
+    label: &str,
+) -> Result<IssueView> {
+    let issue = issue_lookup(&state.pool, key).await?;
+    ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
+    authorize(
+        &state.pool,
+        ctx,
+        Action::IssueUpdate,
+        Some(&issue.project_id),
+        Some(&issue.project_key),
+    )
+    .await
+    .map_err(anyhow_from_tracker)?;
+    let label_id = get_label_id(&state.pool, label).await?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("DELETE FROM issue_labels WHERE issue_id = ?1 AND label_id = ?2")
+        .bind(&issue.issue_id)
+        .bind(&label_id)
+        .execute(&mut *tx)
+        .await?;
+    record_event_tx(
+        &mut tx,
+        &issue.workspace_id,
+        Some(&issue.project_id),
+        "issue",
+        &issue.issue_id,
+        Some(&issue.issue_id),
+        &ctx.actor_id,
+        "issue.unlabeled",
+        json!({"label": label}),
+        Some(&ctx.request_id),
+        None,
+    )
+    .await?;
+    update_search_tx(&mut tx, &issue.issue_id).await?;
+    tx.commit().await?;
+    get_issue_view(&state.pool, key, ctx).await
+}
+
+async fn link_issue(
+    state: &AppState,
+    ctx: &AuthContext,
+    key: &str,
+    input: LinkInput,
+) -> Result<LinkView> {
+    if key == input.target {
+        return Err(anyhow!("source and target issue must differ"));
+    }
+    validate_link_type(&input.link_type)?;
+    let source = issue_lookup(&state.pool, key).await?;
+    let target = issue_lookup(&state.pool, &input.target).await?;
+    ensure_project_allowed(ctx, &source.project_key).map_err(anyhow_from_tracker)?;
+    ensure_project_allowed(ctx, &target.project_key).map_err(anyhow_from_tracker)?;
+    authorize(
+        &state.pool,
+        ctx,
+        Action::IssueLink,
+        Some(&source.project_id),
+        Some(&source.project_key),
+    )
+    .await
+    .map_err(anyhow_from_tracker)?;
+    let link_id = new_id();
+    let now = now()?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("INSERT OR IGNORE INTO issue_links (link_id, source_issue_id, target_issue_id, link_type, created_at, created_by_actor_id, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+        .bind(&link_id)
+        .bind(&source.issue_id)
+        .bind(&target.issue_id)
+        .bind(&input.link_type)
+        .bind(&now)
+        .bind(&ctx.actor_id)
+        .bind(json_string(&input.metadata)?)
+        .execute(&mut *tx)
+        .await?;
+    record_event_tx(
+        &mut tx,
+        &source.workspace_id,
+        Some(&source.project_id),
+        "issue_link",
+        &link_id,
+        Some(&source.issue_id),
+        &ctx.actor_id,
+        "issue.linked",
+        json!({"source": key, "target": input.target, "type": input.link_type}),
+        Some(&ctx.request_id),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    get_link_view(&state.pool, &link_id).await
+}
+
+async fn list_links(state: &AppState, ctx: &AuthContext, key: &str) -> Result<Vec<LinkView>> {
+    let issue = issue_lookup(&state.pool, key).await?;
+    ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
+    authorize(
+        &state.pool,
+        ctx,
+        Action::IssueRead,
+        Some(&issue.project_id),
+        Some(&issue.project_key),
+    )
+    .await
+    .map_err(anyhow_from_tracker)?;
+    let rows = sqlx::query("SELECT link_id FROM issue_links WHERE source_issue_id = ?1 OR target_issue_id = ?1 ORDER BY created_at ASC")
+        .bind(&issue.issue_id)
+        .fetch_all(&state.pool)
+        .await?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(get_link_view(&state.pool, &row.try_get::<String, _>("link_id")?).await?);
+    }
+    Ok(out)
+}
+
+async fn list_issues(
+    state: &AppState,
+    ctx: &AuthContext,
+    query: &ListQuery,
+) -> Result<Page<IssueView>> {
+    authorize(&state.pool, ctx, Action::IssueRead, None, None)
+        .await
+        .map_err(anyhow_from_tracker)?;
+    let (limit, offset) = page_params(query)?;
+    let mut qb = QueryBuilder::new(
+        r#"
+        SELECT i.*, p.key project_key,
+          aa.handle assignee_handle, aa.display_name assignee_display_name,
+          ra.handle reporter_handle, ra.display_name reporter_display_name,
+          GROUP_CONCAT(l.name, char(31)) labels_csv
+        FROM issues i
+        JOIN projects p ON p.project_id = i.project_id
+        LEFT JOIN actors aa ON aa.actor_id = i.assignee_actor_id
+        LEFT JOIN actors ra ON ra.actor_id = i.reporter_actor_id
+        LEFT JOIN issue_labels il ON il.issue_id = i.issue_id
+        LEFT JOIN labels l ON l.label_id = il.label_id
+        WHERE 1=1
+        "#,
+    );
+    let archived = query.archived.unwrap_or(false);
+    if !archived {
+        qb.push(" AND i.archived_at IS NULL");
+    }
+    if !ctx.project_allowlist.is_empty() {
+        qb.push(" AND p.key IN (");
+        let mut separated = qb.separated(", ");
+        for project in &ctx.project_allowlist {
+            separated.push_bind(project);
+        }
+        separated.push_unseparated(")");
+    }
+    if let Some(project) = &query.project {
+        ensure_project_allowed(ctx, project).map_err(anyhow_from_tracker)?;
+        qb.push(" AND p.key = ").push_bind(project);
+    }
+    if let Some(status) = &query.status {
+        qb.push(" AND i.status = ").push_bind(status);
+    }
+    if let Some(priority) = &query.priority {
+        qb.push(" AND i.priority = ").push_bind(priority);
+    }
+    if let Some(assignee) = &query.assignee {
+        qb.push(" AND aa.handle = ").push_bind(assignee);
+    }
+    if let Some(reporter) = &query.reporter {
+        qb.push(" AND ra.handle = ").push_bind(reporter);
+    }
+    if let Some(label) = &query.label {
+        qb.push(
+            " AND EXISTS (SELECT 1 FROM issue_labels fil JOIN labels fl ON fl.label_id = fil.label_id WHERE fil.issue_id = i.issue_id AND fl.name = ",
+        )
+        .push_bind(label)
+        .push(")");
+    }
+    if let Some(q) = &query.q {
+        qb.push(" AND i.issue_id IN (SELECT issue_id FROM issue_search WHERE issue_search MATCH ")
+            .push_bind(fts_query(q))
+            .push(")");
+    }
+    qb.push(" GROUP BY i.issue_id");
+    match query.sort.as_deref().unwrap_or("updated_desc") {
+        "created_asc" => qb.push(" ORDER BY i.created_at ASC, i.key ASC"),
+        "updated_asc" => qb.push(" ORDER BY i.updated_at ASC, i.key ASC"),
+        "key_asc" => qb.push(" ORDER BY p.key ASC, i.number ASC"),
+        "key_desc" => qb.push(" ORDER BY p.key DESC, i.number DESC"),
+        "created_desc" => qb.push(" ORDER BY i.created_at DESC, i.key DESC"),
+        "updated_desc" => qb.push(" ORDER BY i.updated_at DESC, i.key DESC"),
+        "priority_asc" => qb.push(" ORDER BY i.priority ASC, i.updated_at DESC, i.key DESC"),
+        "priority_desc" => qb.push(" ORDER BY i.priority DESC, i.updated_at DESC, i.key DESC"),
+        other => return Err(anyhow!("invalid sort: {other}")),
+    };
+    qb.push(" LIMIT ")
+        .push_bind(limit + 1)
+        .push(" OFFSET ")
+        .push_bind(offset);
+    let rows = qb.build().fetch_all(&state.pool).await?;
+    let (rows, next_cursor) = trim_page(rows, limit, offset);
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(issue_from_row(row)?);
+    }
+    Ok(Page { items, next_cursor })
+}
+
+async fn get_issue_view(pool: &SqlitePool, key: &str, ctx: &AuthContext) -> Result<IssueView> {
+    let row = sqlx::query(
+        r#"
+        SELECT i.*, p.key project_key,
+          aa.handle assignee_handle, aa.display_name assignee_display_name,
+          ra.handle reporter_handle, ra.display_name reporter_display_name
+        FROM issues i
+        JOIN projects p ON p.project_id = i.project_id
+        LEFT JOIN actors aa ON aa.actor_id = i.assignee_actor_id
+        LEFT JOIN actors ra ON ra.actor_id = i.reporter_actor_id
+        WHERE i.key = ?1
+        "#,
+    )
+    .bind(key)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| anyhow!("issue not found: {key}"))?;
+    let project: String = row.try_get("project_key")?;
+    ensure_project_allowed(ctx, &project).map_err(anyhow_from_tracker)?;
+    let issue_id: String = row.try_get("issue_id")?;
+    let labels_csv = issue_labels(pool, &issue_id).await?.join("\u{1f}");
+    issue_from_row_with_labels(row, project, labels_csv)
+}
+
+fn issue_from_row(row: SqliteRow) -> Result<IssueView> {
+    let project: String = row.try_get("project_key")?;
+    let labels_csv = row
+        .try_get::<Option<String>, _>("labels_csv")?
+        .unwrap_or_default();
+    issue_from_row_with_labels(row, project, labels_csv)
+}
+
+fn issue_from_row_with_labels(
+    row: SqliteRow,
+    project: String,
+    labels_csv: String,
+) -> Result<IssueView> {
+    Ok(IssueView {
+        id: row.try_get("issue_id")?,
+        key: row.try_get("key")?,
+        project,
+        number: row.try_get("number")?,
+        title: row.try_get("title")?,
+        body: row.try_get("body")?,
+        status: row.try_get("status")?,
+        priority: row.try_get("priority")?,
+        labels: labels_csv
+            .split('\u{1f}')
+            .filter(|label| !label.is_empty())
+            .map(str::to_string)
+            .collect(),
+        assignee: optional_actor(
+            row.try_get("assignee_handle")?,
+            row.try_get("assignee_display_name")?,
+        ),
+        reporter: optional_actor(
+            row.try_get("reporter_handle")?,
+            row.try_get("reporter_display_name")?,
+        ),
+        external: parse_json(row.try_get::<String, _>("external_json")?)?,
+        metadata: parse_json(row.try_get::<String, _>("metadata_json")?)?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        closed_at: row.try_get("closed_at")?,
+        archived_at: row.try_get("archived_at")?,
+    })
+}
+
+async fn get_comment_view(pool: &SqlitePool, comment_id: &str) -> Result<CommentView> {
+    let row = sqlx::query(
+        r#"
+        SELECT c.*, i.key issue_key, a.handle, a.display_name
+        FROM comments c
+        JOIN issues i ON i.issue_id = c.issue_id
+        JOIN actors a ON a.actor_id = c.author_actor_id
+        WHERE c.comment_id = ?1
+        "#,
+    )
+    .bind(comment_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| anyhow!("comment not found: {comment_id}"))?;
+    Ok(CommentView {
+        id: row.try_get("comment_id")?,
+        issue_key: row.try_get("issue_key")?,
+        author: ActorLite {
+            handle: row.try_get("handle")?,
+            display_name: row.try_get("display_name")?,
+        },
+        body: row.try_get("body")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        archived_at: row.try_get("archived_at")?,
+        metadata: parse_json(row.try_get::<String, _>("metadata_json")?)?,
+        external: parse_json(row.try_get::<String, _>("external_json")?)?,
+    })
+}
+
+async fn list_events(
+    pool: &SqlitePool,
+    issue_id: Option<&str>,
+    query: &ListQuery,
+) -> Result<Page<EventView>> {
+    let (limit, offset) = page_params(query)?;
+    let rows = if let Some(issue_id) = issue_id {
+        sqlx::query("SELECT event_id FROM events WHERE issue_id = ?1 ORDER BY created_at ASC LIMIT ?2 OFFSET ?3")
+            .bind(issue_id)
+            .bind(limit + 1)
+            .bind(offset)
+            .fetch_all(pool)
+            .await?
+    } else {
+        sqlx::query("SELECT event_id FROM events ORDER BY created_at DESC LIMIT ?1 OFFSET ?2")
+            .bind(limit + 1)
+            .bind(offset)
+            .fetch_all(pool)
+            .await?
+    };
+    let (rows, next_cursor) = trim_page(rows, limit, offset);
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(get_event_view(pool, &row.try_get::<String, _>("event_id")?).await?);
+    }
+    Ok(Page { items, next_cursor })
+}
+
+async fn get_event_view(pool: &SqlitePool, event_id: &str) -> Result<EventView> {
+    let row = sqlx::query(
+        r#"
+        SELECT e.*, p.key project_key, i.key issue_key, a.handle, a.display_name
+        FROM events e
+        LEFT JOIN projects p ON p.project_id = e.project_id
+        LEFT JOIN issues i ON i.issue_id = e.issue_id
+        JOIN actors a ON a.actor_id = e.actor_id
+        WHERE e.event_id = ?1
+        "#,
+    )
+    .bind(event_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(EventView {
+        id: row.try_get("event_id")?,
+        project: row.try_get("project_key")?,
+        entity_type: row.try_get("entity_type")?,
+        entity_id: row.try_get("entity_id")?,
+        issue_key: row.try_get("issue_key")?,
+        actor: ActorLite {
+            handle: row.try_get("handle")?,
+            display_name: row.try_get("display_name")?,
+        },
+        action: row.try_get("action")?,
+        payload: parse_json(row.try_get::<String, _>("payload_json")?)?,
+        created_at: row.try_get("created_at")?,
+        request_id: row.try_get("request_id")?,
+        external: parse_json(row.try_get::<String, _>("external_json")?)?,
+    })
+}
+
+async fn get_project_view(pool: &SqlitePool, key: &str) -> Result<ProjectView> {
+    let row = sqlx::query("SELECT * FROM projects WHERE key = ?1")
+        .bind(key)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| anyhow!("project not found: {key}"))?;
+    project_from_row(row)
+}
+
+fn project_from_row(row: SqliteRow) -> Result<ProjectView> {
+    Ok(ProjectView {
+        id: row.try_get("project_id")?,
+        key: row.try_get("key")?,
+        name: row.try_get("name")?,
+        status: row.try_get("status")?,
+        next_issue_number: row.try_get("next_issue_number")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        metadata: parse_json(row.try_get::<String, _>("metadata_json")?)?,
+    })
+}
+
+fn label_from_row(row: SqliteRow) -> Result<LabelView> {
+    Ok(LabelView {
+        id: row.try_get("label_id")?,
+        name: row.try_get("name")?,
+        color: row.try_get("color")?,
+        description: row.try_get("description")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        metadata: parse_json(row.try_get::<String, _>("metadata_json")?)?,
+    })
+}
+
+async fn get_label_view(pool: &SqlitePool, name: &str) -> Result<LabelView> {
+    let row = sqlx::query("SELECT * FROM labels WHERE name = ?1")
+        .bind(name)
+        .fetch_one(pool)
+        .await?;
+    label_from_row(row)
+}
+
+async fn get_link_view(pool: &SqlitePool, link_id: &str) -> Result<LinkView> {
+    let row = sqlx::query(
+        r#"
+        SELECT l.*, si.key source_key, ti.key target_key, a.handle, a.display_name
+        FROM issue_links l
+        JOIN issues si ON si.issue_id = l.source_issue_id
+        JOIN issues ti ON ti.issue_id = l.target_issue_id
+        JOIN actors a ON a.actor_id = l.created_by_actor_id
+        WHERE l.link_id = ?1
+        "#,
+    )
+    .bind(link_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(LinkView {
+        id: row.try_get("link_id")?,
+        source: row.try_get("source_key")?,
+        target: row.try_get("target_key")?,
+        link_type: row.try_get("link_type")?,
+        created_at: row.try_get("created_at")?,
+        created_by: ActorLite {
+            handle: row.try_get("handle")?,
+            display_name: row.try_get("display_name")?,
+        },
+        metadata: parse_json(row.try_get::<String, _>("metadata_json")?)?,
+    })
+}
+
+#[derive(Debug)]
+struct IssueLookup {
+    issue_id: String,
+    project_id: String,
+    workspace_id: String,
+    project_key: String,
+    status: String,
+}
+
+async fn issue_lookup(pool: &SqlitePool, key: &str) -> Result<IssueLookup> {
+    let row = sqlx::query("SELECT i.issue_id, i.status, i.project_id, p.workspace_id, p.key project_key FROM issues i JOIN projects p ON p.project_id = i.project_id WHERE i.key = ?1")
+        .bind(key)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| anyhow!("issue not found: {key}"))?;
+    Ok(IssueLookup {
+        issue_id: row.try_get("issue_id")?,
+        project_id: row.try_get("project_id")?,
+        workspace_id: row.try_get("workspace_id")?,
+        project_key: row.try_get("project_key")?,
+        status: row.try_get("status")?,
+    })
+}
+
+#[derive(Debug)]
+struct ProjectLookup {
+    project_id: String,
+    key: String,
+}
+
+async fn project_lookup(pool: &SqlitePool, key: &str) -> Result<ProjectLookup> {
+    let row =
+        sqlx::query("SELECT project_id, key FROM projects WHERE key = ?1 AND status != 'archived'")
+            .bind(key)
+            .fetch_optional(pool)
+            .await?
+            .ok_or_else(|| anyhow!("project not found: {key}"))?;
+    Ok(ProjectLookup {
+        project_id: row.try_get("project_id")?,
+        key: row.try_get("key")?,
+    })
+}
+
+async fn get_workspace_id(pool: &SqlitePool) -> Result<String> {
+    Ok(
+        sqlx::query_scalar("SELECT workspace_id FROM workspaces LIMIT 1")
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+async fn get_project_id(pool: &SqlitePool, key: &str) -> Result<String> {
+    sqlx::query_scalar("SELECT project_id FROM projects WHERE key = ?1")
+        .bind(key)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| anyhow!("project not found: {key}"))
+}
+
+async fn get_actor_id(pool: &SqlitePool, handle: &str) -> Result<String> {
+    sqlx::query_scalar("SELECT actor_id FROM actors WHERE handle = ?1")
+        .bind(handle)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| anyhow!("actor not found: {handle}"))
+}
+
+async fn get_active_actor_id(pool: &SqlitePool, handle: &str) -> Result<String> {
+    sqlx::query_scalar("SELECT actor_id FROM actors WHERE handle = ?1 AND status = 'active'")
+        .bind(handle)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| anyhow!("active actor not found: {handle}"))
+}
+
+async fn issue_labels(pool: &SqlitePool, issue_id: &str) -> Result<Vec<String>> {
+    let rows = sqlx::query("SELECT l.name FROM issue_labels il JOIN labels l ON l.label_id = il.label_id WHERE il.issue_id = ?1 ORDER BY l.name")
+        .bind(issue_id)
+        .fetch_all(pool)
+        .await?;
+    rows.into_iter()
+        .map(|r| r.try_get("name").map_err(anyhow::Error::from))
+        .collect()
+}
+
+async fn get_label_id(pool: &SqlitePool, name: &str) -> Result<String> {
+    sqlx::query_scalar("SELECT label_id FROM labels WHERE name = ?1")
+        .bind(name)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| anyhow!("label not found: {name}"))
+}
+
+async fn ensure_label_tx(
+    tx: &mut Transaction<'_, sqlx::Sqlite>,
+    workspace_id: &str,
+    name: &str,
+) -> Result<String> {
+    validate_label_name(name)?;
+    if let Some(label_id) =
+        sqlx::query_scalar::<_, String>("SELECT label_id FROM labels WHERE name = ?1")
+            .bind(name)
+            .fetch_optional(&mut **tx)
+            .await?
+    {
+        return Ok(label_id);
+    }
+    let label_id = new_id();
+    let now = now()?;
+    sqlx::query("INSERT INTO labels (label_id, workspace_id, name, created_at, updated_at, metadata_json) VALUES (?1, ?2, ?3, ?4, ?4, '{}')")
+        .bind(&label_id)
+        .bind(workspace_id)
+        .bind(name)
+        .bind(&now)
+        .execute(&mut **tx)
+        .await?;
+    Ok(label_id)
+}
+
+async fn update_search_tx(tx: &mut Transaction<'_, sqlx::Sqlite>, issue_id: &str) -> Result<()> {
+    let row = sqlx::query("SELECT key, title, body FROM issues WHERE issue_id = ?1")
+        .bind(issue_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    let labels: Vec<String> = sqlx::query("SELECT l.name FROM issue_labels il JOIN labels l ON l.label_id = il.label_id WHERE il.issue_id = ?1")
+        .bind(issue_id)
+        .fetch_all(&mut **tx)
+        .await?
+        .into_iter()
+        .map(|r| r.try_get::<String, _>("name").unwrap_or_default())
+        .collect();
+    sqlx::query("DELETE FROM issue_search WHERE issue_id = ?1")
+        .bind(issue_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO issue_search (issue_id, key, title, body, labels) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    .bind(issue_id)
+    .bind(row.try_get::<String, _>("key")?)
+    .bind(row.try_get::<String, _>("title")?)
+    .bind(row.try_get::<String, _>("body")?)
+    .bind(labels.join(" "))
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_event_pool(
+    pool: &SqlitePool,
+    workspace_id: &str,
+    project_id: Option<&str>,
+    entity_type: &str,
+    entity_id: &str,
+    issue_id: Option<&str>,
+    actor_id: &str,
+    action: &str,
+    payload: Value,
+    request_id: Option<&str>,
+    external: Option<&Value>,
+) -> Result<()> {
+    sqlx::query("INSERT INTO events (event_id, workspace_id, project_id, entity_type, entity_id, issue_id, actor_id, action, payload_json, created_at, request_id, external_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)")
+        .bind(new_id())
+        .bind(workspace_id)
+        .bind(project_id)
+        .bind(entity_type)
+        .bind(entity_id)
+        .bind(issue_id)
+        .bind(actor_id)
+        .bind(action)
+        .bind(json_string(&payload)?)
+        .bind(now()?)
+        .bind(request_id)
+        .bind(json_string(external.unwrap_or(&json!({})))?)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_event_tx(
+    tx: &mut Transaction<'_, sqlx::Sqlite>,
+    workspace_id: &str,
+    project_id: Option<&str>,
+    entity_type: &str,
+    entity_id: &str,
+    issue_id: Option<&str>,
+    actor_id: &str,
+    action: &str,
+    payload: Value,
+    request_id: Option<&str>,
+    external: Option<&Value>,
+) -> Result<()> {
+    sqlx::query("INSERT INTO events (event_id, workspace_id, project_id, entity_type, entity_id, issue_id, actor_id, action, payload_json, created_at, request_id, external_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)")
+        .bind(new_id())
+        .bind(workspace_id)
+        .bind(project_id)
+        .bind(entity_type)
+        .bind(entity_id)
+        .bind(issue_id)
+        .bind(actor_id)
+        .bind(action)
+        .bind(json_string(&payload)?)
+        .bind(now()?)
+        .bind(request_id)
+        .bind(json_string(external.unwrap_or(&json!({})))?)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn record_system_event(
+    state: &AppState,
+    action: &str,
+    entity_type: &str,
+    entity_id: &str,
+    payload: Value,
+) -> Result<()> {
+    let workspace_id = get_workspace_id(&state.pool).await?;
+    let system_id = get_actor_id(&state.pool, "system").await?;
+    record_event_pool(
+        &state.pool,
+        &workspace_id,
+        None,
+        entity_type,
+        entity_id,
+        None,
+        &system_id,
+        action,
+        payload,
+        None,
+        None,
+    )
+    .await
+}
+
+async fn db_status(pool: &SqlitePool) -> Result<Value> {
+    let tables = [
+        "workspaces",
+        "projects",
+        "actors",
+        "tokens",
+        "issues",
+        "comments",
+        "events",
+    ];
+    let mut counts = Map::new();
+    for table in tables {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        let count: i64 = sqlx::query_scalar(&sql).fetch_one(pool).await?;
+        counts.insert(table.to_string(), json!(count));
+    }
+    Ok(json!({"ok": true, "counts": counts}))
+}
+
+fn import_preview(file: &Path) -> Result<Value> {
+    let items = parse_import_file(file)?;
+    Ok(json!({"valid": true, "count": items.len(), "errors": []}))
+}
+
+async fn import_run(state: &AppState, file: &Path) -> Result<Value> {
+    let items = parse_import_file(file)?;
+    let system = AuthContext {
+        request_id: new_id(),
+        actor_id: get_actor_id(&state.pool, "system").await?,
+        actor_handle: "system".to_string(),
+        actor_kind: ActorKind::System,
+        identity_id: None,
+        scopes: ["admin:all".to_string()].into_iter().collect(),
+        project_allowlist: HashSet::new(),
+        external: json!({}),
+    };
+    for issue in &items {
+        validate_create_issue_input(state, &system, issue).await?;
+    }
+    let mut created = 0;
+    for issue in items {
+        create_issue(state, &system, issue).await?;
+        created += 1;
+    }
+    record_system_event(
+        state,
+        "import.completed",
+        "import",
+        "run",
+        json!({"created": created}),
+    )
+    .await?;
+    Ok(json!({"created": created}))
+}
+
+fn parse_import_file(file: &Path) -> Result<Vec<CreateIssueInput>> {
+    let text = fs::read_to_string(file)?;
+    match file.extension().and_then(|ext| ext.to_str()) {
+        Some("csv") => parse_csv_issues(&text),
+        Some("jsonl") => text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).with_context(|| "invalid JSONL issue row"))
+            .collect(),
+        _ => Err(anyhow!(
+            "unsupported import file extension; use .csv or .jsonl"
+        )),
+    }
+}
+
+fn parse_csv_issues(text: &str) -> Result<Vec<CreateIssueInput>> {
+    let mut reader = csv::ReaderBuilder::new()
+        .trim(csv::Trim::All)
+        .from_reader(text.as_bytes());
+    let headers = reader
+        .headers()
+        .with_context(|| "CSV header is required")?
+        .clone();
+    let mut issues = Vec::new();
+    for record in reader.records() {
+        let record = record?;
+        let mut row: BTreeMap<String, String> = BTreeMap::new();
+        for (header, value) in headers.iter().zip(record.iter()) {
+            row.insert(header.to_string(), value.to_string());
+        }
+        let title = row
+            .get("title")
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| anyhow!("CSV title field is required"))?
+            .to_string();
+        let labels = row
+            .get("labels")
+            .map(|value| {
+                value
+                    .split([';', ','])
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        issues.push(CreateIssueInput {
+            project: row.get("project").filter(|v| !v.is_empty()).cloned(),
+            title,
+            body: row.get("body").cloned().unwrap_or_default(),
+            priority: row.get("priority").filter(|v| !v.is_empty()).cloned(),
+            labels,
+            assignee: row.get("assignee").filter(|v| !v.is_empty()).cloned(),
+            metadata: json!({}),
+            external: csv_external(&row),
+        });
+    }
+    Ok(issues)
+}
+
+fn csv_external(row: &BTreeMap<String, String>) -> Value {
+    let mut external = Map::new();
+    for (field, key) in [
+        ("external.run_id", "run_id"),
+        ("external.trace_id", "trace_id"),
+        ("external.pr_number", "pr_number"),
+        ("external.pr_url", "pr_url"),
+    ] {
+        if let Some(value) = row.get(field).filter(|value| !value.is_empty()) {
+            external.insert(key.to_string(), json!(value));
+        }
+    }
+    Value::Object(external)
+}
+
+async fn export_manifest(state: &AppState) -> Result<Value> {
+    let issues: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM issues")
+        .fetch_one(&state.pool)
+        .await?;
+    let comments: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM comments")
+        .fetch_one(&state.pool)
+        .await?;
+    let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+        .fetch_one(&state.pool)
+        .await?;
+    Ok(json!({
+        "format": "issue-tracker.issuepack",
+        "version": "0.1",
+        "exported_at": now()?,
+        "workspace": {"name": state.config.workspace.name},
+        "counts": {"issues": issues, "comments": comments, "events": events}
+    }))
+}
+
+async fn export_issuepack(state: &AppState, output: &Path) -> Result<Value> {
+    let manifest = export_manifest(state).await?;
+    fs::create_dir_all(output)?;
+    fs::write(
+        output.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    fs::write(
+        output.join("config.toml"),
+        toml::to_string_pretty(&*state.config)?,
+    )?;
+    export_table_jsonl(&state.pool, "actors", &output.join("actors.jsonl")).await?;
+    export_table_jsonl(&state.pool, "projects", &output.join("projects.jsonl")).await?;
+    export_table_jsonl(&state.pool, "issues", &output.join("issues.jsonl")).await?;
+    export_table_jsonl(&state.pool, "comments", &output.join("comments.jsonl")).await?;
+    export_table_jsonl(&state.pool, "labels", &output.join("labels.jsonl")).await?;
+    export_table_jsonl(
+        &state.pool,
+        "issue_labels",
+        &output.join("issue_labels.jsonl"),
+    )
+    .await?;
+    export_table_jsonl(
+        &state.pool,
+        "issue_links",
+        &output.join("issue_links.jsonl"),
+    )
+    .await?;
+    export_table_jsonl(&state.pool, "events", &output.join("events.jsonl")).await?;
+    record_system_event(
+        state,
+        "export.completed",
+        "export",
+        "issuepack",
+        manifest.clone(),
+    )
+    .await?;
+    Ok(json!({"output": output, "manifest": manifest}))
+}
+
+async fn export_table_jsonl(pool: &SqlitePool, table: &str, output: &Path) -> Result<()> {
+    let columns = match table {
+        "actors" => [
+            "actor_id",
+            "workspace_id",
+            "kind",
+            "handle",
+            "display_name",
+            "status",
+            "created_at",
+            "updated_at",
+            "metadata_json",
+        ]
+        .as_slice(),
+        "projects" => [
+            "project_id",
+            "workspace_id",
+            "key",
+            "name",
+            "status",
+            "next_issue_number",
+            "created_at",
+            "updated_at",
+            "metadata_json",
+        ]
+        .as_slice(),
+        "issues" => [
+            "issue_id",
+            "project_id",
+            "number",
+            "key",
+            "title",
+            "body",
+            "status",
+            "priority",
+            "assignee_actor_id",
+            "reporter_actor_id",
+            "created_at",
+            "updated_at",
+            "closed_at",
+            "archived_at",
+            "metadata_json",
+            "external_json",
+        ]
+        .as_slice(),
+        "comments" => [
+            "comment_id",
+            "issue_id",
+            "author_actor_id",
+            "body",
+            "created_at",
+            "updated_at",
+            "archived_at",
+            "metadata_json",
+            "external_json",
+        ]
+        .as_slice(),
+        "labels" => [
+            "label_id",
+            "workspace_id",
+            "name",
+            "color",
+            "description",
+            "created_at",
+            "updated_at",
+            "metadata_json",
+        ]
+        .as_slice(),
+        "issue_labels" => ["issue_id", "label_id", "created_at", "created_by_actor_id"].as_slice(),
+        "issue_links" => [
+            "link_id",
+            "source_issue_id",
+            "target_issue_id",
+            "link_type",
+            "created_at",
+            "created_by_actor_id",
+            "metadata_json",
+        ]
+        .as_slice(),
+        "events" => [
+            "event_id",
+            "workspace_id",
+            "project_id",
+            "entity_type",
+            "entity_id",
+            "issue_id",
+            "actor_id",
+            "identity_id",
+            "delegated_by_actor_id",
+            "action",
+            "payload_json",
+            "created_at",
+            "request_id",
+            "external_json",
+        ]
+        .as_slice(),
+        _ => return Err(anyhow!("unsupported export table")),
+    };
+    let select_columns = columns
+        .iter()
+        .map(|column| format!("CAST({column} AS TEXT) AS {column}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT {select_columns} FROM {table} ORDER BY 1");
+    let rows = sqlx::query(&sql).fetch_all(pool).await?;
+    let mut file = fs::File::create(output)?;
+    for row in rows {
+        let mut item = Map::new();
+        for column in columns {
+            let value: Option<String> = row.try_get(*column)?;
+            item.insert(
+                (*column).to_string(),
+                value.map(Value::String).unwrap_or(Value::Null),
+            );
+        }
+        writeln!(file, "{}", serde_json::to_string(&Value::Object(item))?)?;
+    }
+    Ok(())
+}
+
+async fn export_jsonl(state: &AppState, output: &Path) -> Result<Value> {
+    let rows = sqlx::query(
+        "SELECT key, title, body, status, priority, external_json FROM issues ORDER BY key",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    let mut file = fs::File::create(output)?;
+    for row in rows {
+        let item = json!({
+            "key": row.try_get::<String, _>("key")?,
+            "title": row.try_get::<String, _>("title")?,
+            "body": row.try_get::<String, _>("body")?,
+            "status": row.try_get::<String, _>("status")?,
+            "priority": row.try_get::<Option<String>, _>("priority")?,
+            "external": parse_json::<Value>(row.try_get::<String, _>("external_json")?)?,
+        });
+        writeln!(file, "{}", serde_json::to_string(&item)?)?;
+    }
+    record_system_event(
+        state,
+        "export.completed",
+        "export",
+        "jsonl",
+        json!({"output": output}),
+    )
+    .await?;
+    Ok(json!({"output": output}))
+}

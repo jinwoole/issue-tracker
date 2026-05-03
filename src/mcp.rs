@@ -1,0 +1,350 @@
+use super::*;
+
+pub(crate) async fn serve_mcp_stdio(state: AppState, args: &McpArgs) -> Result<()> {
+    let actor = args
+        .actor
+        .clone()
+        .or_else(|| env::var("ISSUE_TRACKER_ACTOR").ok())
+        .ok_or_else(|| anyhow!("MCP actor is required; pass --actor or ISSUE_TRACKER_ACTOR"))?;
+    let actor_row = sqlx::query("SELECT actor_id, kind, status FROM actors WHERE handle = ?1")
+        .bind(&actor)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| anyhow!("actor not found: {actor}"))?;
+    let actor_status: String = actor_row.try_get("status")?;
+    if actor_status != "active" {
+        return Err(anyhow!("MCP actor is disabled: {actor}"));
+    }
+    let actor_kind_raw: String = actor_row.try_get("kind")?;
+    let actor_kind = <ActorKind as FromStr>::from_str(&actor_kind_raw)?;
+    let actor_id: String = actor_row.try_get("actor_id")?;
+    let scopes: HashSet<String> = if args.scopes.is_empty() {
+        ["issue:read"].into_iter().map(str::to_string).collect()
+    } else {
+        for scope in &args.scopes {
+            validate_scope(scope)?;
+        }
+        args.scopes.iter().cloned().collect()
+    };
+    let ctx = AuthContext {
+        request_id: new_id(),
+        actor_id,
+        actor_handle: actor.clone(),
+        actor_kind,
+        identity_id: None,
+        scopes,
+        project_allowlist: HashSet::new(),
+        external: json!({}),
+    };
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let request: Value = serde_json::from_str(&line)?;
+        let id = request.get("id").cloned().unwrap_or(json!(null));
+        let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+        let response = match method {
+            "initialize" => json!({"jsonrpc": "2.0", "id": id, "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
+                "serverInfo": {"name": "issue-tracker", "version": "0.1.0"}
+            }}),
+            "tools/list" => json!({"jsonrpc": "2.0", "id": id, "result": {"tools": mcp_tools()}}),
+            "resources/list" => {
+                json!({"jsonrpc": "2.0", "id": id, "result": {"resources": mcp_resources()}})
+            }
+            "prompts/list" => {
+                json!({"jsonrpc": "2.0", "id": id, "result": {"prompts": mcp_prompts()}})
+            }
+            "tools/call" => {
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let arguments = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                match mcp_tool_call(&state, &ctx, name, arguments).await {
+                    Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                    Err(err) => {
+                        let message = err.to_string();
+                        let code = if message.starts_with("unknown tool:") {
+                            -32601
+                        } else {
+                            -32000
+                        };
+                        mcp_error(id, code, message)
+                    }
+                }
+            }
+            "resources/read" => {
+                let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                match mcp_resource_read(&state, &ctx, uri).await {
+                    Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                    Err(err) => mcp_error(id, -32000, err.to_string()),
+                }
+            }
+            _ => mcp_error(id, -32601, format!("unknown method: {method}")),
+        };
+        writeln!(stdout, "{}", response)?;
+        stdout.flush()?;
+    }
+    Ok(())
+}
+
+fn mcp_error(id: Value, code: i64, message: String) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+fn mcp_tools() -> Value {
+    json!([
+        {"name": "issue.search", "description": "Search issues"},
+        {"name": "issue.get", "description": "Get an issue"},
+        {"name": "issue.create", "description": "Create an issue"},
+        {"name": "issue.update", "description": "Update an issue"},
+        {"name": "issue.change_status", "description": "Change issue status"},
+        {"name": "issue.comment", "description": "Add a comment"},
+        {"name": "issue.set_external", "description": "Set external correlation"}
+    ])
+}
+
+fn mcp_resources() -> Value {
+    json!([
+        {"uri": "issue-tracker://workspace", "name": "workspace", "mimeType": "application/json"},
+        {"uri": "issue-tracker://config", "name": "config", "mimeType": "application/json"},
+        {"uri": "issue-tracker://query/issues", "name": "issues query", "mimeType": "application/json"},
+        {"uri": "issue-tracker://project/{key}", "name": "project", "mimeType": "application/json"},
+        {"uri": "issue-tracker://issue/{key}", "name": "issue", "mimeType": "application/json"},
+        {"uri": "issue-tracker://issue/{key}/comments", "name": "issue comments", "mimeType": "application/json"},
+        {"uri": "issue-tracker://issue/{key}/events", "name": "issue events", "mimeType": "application/json"},
+        {"uri": "issue-tracker://actor/{handle}", "name": "actor", "mimeType": "application/json"}
+    ])
+}
+
+fn mcp_prompts() -> Value {
+    json!([
+        {"name": "triage_issue", "arguments": [{"name": "issue_key", "required": true}]},
+        {"name": "summarize_project", "arguments": [{"name": "project", "required": true}, {"name": "status", "required": false}]},
+        {"name": "write_status_update", "arguments": [{"name": "project", "required": true}, {"name": "from", "required": false}, {"name": "to", "required": false}]}
+    ])
+}
+
+fn mcp_issue_query_from_uri(uri: &str) -> Result<ListQuery> {
+    let mut query = ListQuery::default_for_resource();
+    if let Some((_, raw_query)) = uri.split_once('?') {
+        for (key, value) in form_urlencoded::parse(raw_query.as_bytes()) {
+            match key.as_ref() {
+                "project" => query.project = Some(value.into_owned()),
+                "status" => query.status = Some(value.into_owned()),
+                "q" => query.q = Some(value.into_owned()),
+                "label" => query.label = Some(value.into_owned()),
+                "assignee" => query.assignee = Some(value.into_owned()),
+                "reporter" => query.reporter = Some(value.into_owned()),
+                "priority" => query.priority = Some(value.into_owned()),
+                "limit" => {
+                    query.limit = Some(
+                        value
+                            .parse::<i64>()
+                            .map_err(|_| anyhow!("invalid limit in resource uri"))?,
+                    );
+                }
+                "cursor" => query.cursor = Some(value.into_owned()),
+                "sort" => query.sort = Some(value.into_owned()),
+                "archived" => {
+                    query.archived = Some(match value.as_ref() {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(anyhow!("invalid archived in resource uri")),
+                    });
+                }
+                _ => return Err(anyhow!("unsupported issue query parameter: {key}")),
+            }
+        }
+    }
+    Ok(query)
+}
+
+async fn mcp_tool_call(
+    state: &AppState,
+    ctx: &AuthContext,
+    name: &str,
+    args: Value,
+) -> Result<Value> {
+    match name {
+        "issue.search" => {
+            ensure_scope(ctx, "issue:read").map_err(anyhow_from_tracker)?;
+            let query = ListQuery {
+                limit: args.get("limit").and_then(Value::as_i64),
+                cursor: None,
+                q: args.get("q").and_then(Value::as_str).map(str::to_string),
+                project: args
+                    .get("project")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                status: args
+                    .get("status")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                label: args
+                    .get("labels")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                assignee: args
+                    .get("assignee")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                reporter: None,
+                priority: None,
+                archived: Some(false),
+                sort: None,
+            };
+            Ok(
+                json!({"content": [{"type": "text", "text": serde_json::to_string(&list_issues(state, ctx, &query).await?)?}]}),
+            )
+        }
+        "issue.get" => {
+            ensure_scope(ctx, "issue:read").map_err(anyhow_from_tracker)?;
+            let key = args
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("key is required"))?;
+            Ok(
+                json!({"content": [{"type": "text", "text": serde_json::to_string(&get_issue_view(&state.pool, key, ctx).await?)?}]}),
+            )
+        }
+        "issue.create" => {
+            ensure_scope(ctx, "issue:create").map_err(anyhow_from_tracker)?;
+            let input: CreateIssueInput = serde_json::from_value(args)?;
+            Ok(
+                json!({"content": [{"type": "text", "text": serde_json::to_string(&create_issue(state, ctx, input).await?)?}]}),
+            )
+        }
+        "issue.update" => {
+            ensure_scope(ctx, "issue:update").map_err(anyhow_from_tracker)?;
+            let key = args
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("key is required"))?
+                .to_string();
+            let input: UpdateIssueInput = serde_json::from_value(args)?;
+            Ok(
+                json!({"content": [{"type": "text", "text": serde_json::to_string(&update_issue(state, ctx, &key, input).await?)?}]}),
+            )
+        }
+        "issue.change_status" => {
+            ensure_scope(ctx, "issue:status").map_err(anyhow_from_tracker)?;
+            let key = args
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("key is required"))?
+                .to_string();
+            let input: StatusInput = serde_json::from_value(args)?;
+            Ok(
+                json!({"content": [{"type": "text", "text": serde_json::to_string(&change_status(state, ctx, &key, input).await?)?}]}),
+            )
+        }
+        "issue.comment" => {
+            ensure_scope(ctx, "issue:comment").map_err(anyhow_from_tracker)?;
+            let key = args
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("key is required"))?
+                .to_string();
+            let input: CommentInput = serde_json::from_value(args)?;
+            Ok(
+                json!({"content": [{"type": "text", "text": serde_json::to_string(&add_comment(state, ctx, &key, input).await?)?}]}),
+            )
+        }
+        "issue.set_external" => {
+            ensure_scope(ctx, "external:write").map_err(anyhow_from_tracker)?;
+            let key = args
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("key is required"))?
+                .to_string();
+            let mut external = args;
+            if let Some(obj) = external.as_object_mut() {
+                obj.remove("key");
+            }
+            Ok(
+                json!({"content": [{"type": "text", "text": serde_json::to_string(&set_external_refs(state, ctx, &key, external).await?)?}]}),
+            )
+        }
+        _ => Err(anyhow!("unknown tool: {name}")),
+    }
+}
+
+async fn mcp_resource_read(state: &AppState, ctx: &AuthContext, uri: &str) -> Result<Value> {
+    if uri == "issue-tracker://workspace" {
+        ensure_scope(ctx, "project:read").map_err(anyhow_from_tracker)?;
+        let row = sqlx::query("SELECT name FROM workspaces LIMIT 1")
+            .fetch_one(&state.pool)
+            .await?;
+        return Ok(
+            json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&json!({"name": row.try_get::<String, _>("name")?}))?}]}),
+        );
+    }
+    if uri == "issue-tracker://config" {
+        ensure_scope(ctx, "config:read").map_err(anyhow_from_tracker)?;
+        return Ok(
+            json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&*state.config)?}]}),
+        );
+    }
+    if let Some(key) = uri.strip_prefix("issue-tracker://issue/") {
+        ensure_scope(ctx, "issue:read").map_err(anyhow_from_tracker)?;
+        if let Some(key) = key.strip_suffix("/comments") {
+            let query = ListQuery::default_for_resource();
+            return Ok(
+                json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&list_comments(state, ctx, key, &query).await?)?}]}),
+            );
+        }
+        if let Some(key) = key.strip_suffix("/events") {
+            ensure_scope(ctx, "event:read").map_err(anyhow_from_tracker)?;
+            let issue = issue_lookup(&state.pool, key).await?;
+            ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
+            authorize(
+                &state.pool,
+                ctx,
+                Action::EventRead,
+                Some(&issue.project_id),
+                Some(&issue.project_key),
+            )
+            .await
+            .map_err(anyhow_from_tracker)?;
+            let query = ListQuery::default_for_resource();
+            return Ok(
+                json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&list_events(&state.pool, Some(&issue.issue_id), &query).await?)?}]}),
+            );
+        }
+        let key = key.split('/').next().unwrap_or(key);
+        return Ok(
+            json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&get_issue_view(&state.pool, key, ctx).await?)?}]}),
+        );
+    }
+    if let Some(key) = uri.strip_prefix("issue-tracker://project/") {
+        ensure_scope(ctx, "project:read").map_err(anyhow_from_tracker)?;
+        ensure_project_allowed(ctx, key).map_err(anyhow_from_tracker)?;
+        return Ok(
+            json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&get_project_view(&state.pool, key).await?)?}]}),
+        );
+    }
+    if let Some(handle) = uri.strip_prefix("issue-tracker://actor/") {
+        ensure_scope(ctx, "actor:read").map_err(anyhow_from_tracker)?;
+        return Ok(
+            json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&get_actor_view(&state.pool, handle).await?)?}]}),
+        );
+    }
+    if uri.starts_with("issue-tracker://query/issues") {
+        let query = mcp_issue_query_from_uri(uri)?;
+        return Ok(
+            json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&list_issues(state, ctx, &query).await?)?}]}),
+        );
+    }
+    Ok(json!({"contents": []}))
+}
