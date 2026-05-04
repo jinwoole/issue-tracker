@@ -421,9 +421,9 @@ async fn http_list_tokens(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> HttpResult<Page<TokenSummary>> {
-    let _ctx = require_auth(&state, &headers, "token:manage").await?;
+    let ctx = require_auth(&state, &headers, "token:manage").await?;
     Ok(Json(Page {
-        items: list_tokens(&state.pool).await?,
+        items: list_tokens_for_http(&state, &ctx).await?,
         next_cursor: None,
     }))
 }
@@ -433,8 +433,8 @@ async fn http_create_token(
     headers: HeaderMap,
     Json(input): Json<TokenCreateArgs>,
 ) -> HttpResult<CreatedToken> {
-    let _ctx = require_auth(&state, &headers, "token:manage").await?;
-    Ok(Json(create_token(&state, &input).await?))
+    let ctx = require_auth(&state, &headers, "token:manage").await?;
+    Ok(Json(create_token(&state, &input, Some(&ctx)).await?))
 }
 
 async fn http_revoke_token(
@@ -442,8 +442,8 @@ async fn http_revoke_token(
     headers: HeaderMap,
     AxumPath(token_id): AxumPath<String>,
 ) -> HttpResult<TokenSummary> {
-    let _ctx = require_auth(&state, &headers, "token:manage").await?;
-    Ok(Json(revoke_token(&state, &token_id).await?))
+    let ctx = require_auth(&state, &headers, "token:manage").await?;
+    Ok(Json(revoke_token(&state, &token_id, Some(&ctx)).await?))
 }
 
 async fn http_list_events(

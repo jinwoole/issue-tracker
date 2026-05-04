@@ -131,6 +131,211 @@ fn cli_initializes_workspace_creates_actors_tokens_and_keeps_raw_tokens_out_of_d
         )
         .unwrap();
     assert_eq!(token_events, 1);
+
+    let output = bin()
+        .args([
+            "--workspace",
+            &workspace,
+            "--json",
+            "token",
+            "create",
+            "--actor",
+            "system",
+            "--name",
+            "local-system",
+            "--scope",
+            "issue:read",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let system_token: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(system_token["actor"]["handle"], "system");
+}
+
+#[tokio::test]
+async fn http_token_management_is_limited_to_self_and_cannot_escalate() {
+    let tmp = TempDir::new().unwrap();
+    let workspace = workspace_arg(tmp.path());
+    init_workspace(&workspace);
+    create_actor(&workspace, "worker");
+    create_actor(&workspace, "other");
+    create_project(&workspace, "APP");
+
+    let worker = create_token(
+        &workspace,
+        "worker",
+        &["token:manage", "issue:read", "issue:create"],
+        &["CORE"],
+    );
+    let other_output = bin()
+        .args([
+            "--workspace",
+            &workspace,
+            "--json",
+            "token",
+            "create",
+            "--actor",
+            "other",
+            "--name",
+            "other-api",
+            "--scope",
+            "token:manage",
+            "--scope",
+            "issue:read",
+            "--project",
+            "CORE",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        other_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&other_output.stderr)
+    );
+    let other_token_id = serde_json::from_slice::<Value>(&other_output.stdout).unwrap()
+        ["token_summary"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let owner_handle = std::env::var("USER").unwrap_or_else(|_| "local".to_string());
+    let owner = create_token(
+        &workspace,
+        &owner_handle,
+        &["admin:all", "token:manage"],
+        &[],
+    );
+
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let mut server = spawn_server(&workspace, &addr);
+    wait_ready(port, &mut server).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+
+    let rotated: Value = client
+        .post(format!("{base}/api/v1/tokens"))
+        .bearer_auth(&worker)
+        .json(&json!({
+            "name": "rotated",
+            "scopes": ["issue:read"],
+            "projects": ["CORE"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rotated["actor"]["handle"], "worker");
+    let rotated_id = rotated["token_summary"]["id"].as_str().unwrap();
+
+    for payload in [
+        json!({"name": "too-powerful", "scopes": ["admin:all"], "projects": ["CORE"]}),
+        json!({"name": "config", "scopes": ["config:write"], "projects": ["CORE"]}),
+        json!({"name": "app", "scopes": ["issue:read"], "projects": ["APP"]}),
+        json!({"actor": "other", "name": "other", "scopes": ["issue:read"], "projects": ["CORE"]}),
+        json!({"actor": "system", "name": "system", "scopes": ["issue:read"], "projects": ["CORE"]}),
+    ] {
+        let response = client
+            .post(format!("{base}/api/v1/tokens"))
+            .bearer_auth(&worker)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    let owner_system = client
+        .post(format!("{base}/api/v1/tokens"))
+        .bearer_auth(&owner)
+        .json(
+            &json!({"actor": "system", "name": "system", "scopes": ["issue:read"], "projects": []}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(owner_system.status(), StatusCode::FORBIDDEN);
+
+    let owner_other = client
+        .post(format!("{base}/api/v1/tokens"))
+        .bearer_auth(&owner)
+        .json(&json!({"actor": "other", "name": "other", "scopes": ["issue:read"], "projects": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(owner_other.status(), StatusCode::FORBIDDEN);
+
+    let page: Value = client
+        .get(format!("{base}/api/v1/tokens"))
+        .bearer_auth(&worker)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|token| token["actor"]["handle"] == "worker"));
+
+    let denied_revoke = client
+        .post(format!("{base}/api/v1/tokens/{other_token_id}/revoke"))
+        .bearer_auth(&worker)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_revoke.status(), StatusCode::FORBIDDEN);
+
+    let owner_page: Value = client
+        .get(format!("{base}/api/v1/tokens"))
+        .bearer_auth(&owner)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(owner_page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|token| token["actor"]["handle"] == "other"));
+
+    client
+        .post(format!("{base}/api/v1/tokens/{other_token_id}/revoke"))
+        .bearer_auth(&owner)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    client
+        .post(format!("{base}/api/v1/tokens/{rotated_id}/revoke"))
+        .bearer_auth(&worker)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    server.kill().ok();
+    server.wait().ok();
 }
 
 #[tokio::test]

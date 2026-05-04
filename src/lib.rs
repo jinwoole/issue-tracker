@@ -171,8 +171,8 @@ enum TokenCommand {
 
 #[derive(Args, Deserialize)]
 struct TokenCreateArgs {
-    #[arg(long)]
-    actor: String,
+    #[arg(long, required = true)]
+    actor: Option<String>,
     #[arg(long, default_value = "default")]
     name: String,
     #[arg(long = "scope")]
@@ -790,7 +790,7 @@ pub async fn run() -> Result<()> {
             let state = load_state(&cli).await?;
             match command {
                 TokenCommand::Create(args) => {
-                    let token = create_token(&state, args).await?;
+                    let token = create_token(&state, args, None).await?;
                     print_output(cli.json, &token)?;
                 }
                 TokenCommand::List => {
@@ -804,7 +804,7 @@ pub async fn run() -> Result<()> {
                     )?;
                 }
                 TokenCommand::Revoke { token_id } => {
-                    let token = revoke_token(&state, token_id).await?;
+                    let token = revoke_token(&state, token_id, None).await?;
                     print_output(cli.json, &token)?;
                 }
             }
@@ -1486,22 +1486,34 @@ fn actor_from_row(row: SqliteRow) -> Result<ActorView> {
     })
 }
 
-async fn create_token(state: &AppState, args: &TokenCreateArgs) -> Result<CreatedToken> {
+async fn create_token(
+    state: &AppState,
+    args: &TokenCreateArgs,
+    issuer: Option<&AuthContext>,
+) -> Result<CreatedToken> {
     if args.scopes.is_empty() {
         return Err(anyhow!("at least one --scope is required"));
     }
     for scope in &args.scopes {
         validate_scope(scope)?;
     }
+    let actor_handle = args
+        .actor
+        .as_deref()
+        .or_else(|| issuer.map(|ctx| ctx.actor_handle.as_str()))
+        .ok_or_else(|| anyhow!("--actor is required"))?;
+    if let Some(ctx) = issuer {
+        authorize_token_create(state, ctx, actor_handle, args).await?;
+    }
     let actor_row =
         sqlx::query("SELECT actor_id, handle, display_name, status FROM actors WHERE handle = ?1")
-            .bind(&args.actor)
+            .bind(actor_handle)
             .fetch_optional(&state.pool)
             .await?
-            .ok_or_else(|| anyhow!("actor not found: {}", args.actor))?;
+            .ok_or_else(|| anyhow!("actor not found: {actor_handle}"))?;
     let status: String = actor_row.try_get("status")?;
     if status != "active" {
-        return Err(anyhow!("actor is disabled: {}", args.actor));
+        return Err(anyhow!("actor is disabled: {actor_handle}"));
     }
     for project in &args.projects {
         validate_project_key(project)?;
@@ -1519,6 +1531,10 @@ async fn create_token(state: &AppState, args: &TokenCreateArgs) -> Result<Create
     let expires_at = parse_expires(args.expires_in.as_deref())?;
     let workspace_id = get_workspace_id(&state.pool).await?;
     let system_id = get_actor_id(&state.pool, "system").await?;
+    let event_actor_id = issuer
+        .map(|ctx| ctx.actor_id.clone())
+        .unwrap_or(system_id.clone());
+    let request_id = issuer.map(|ctx| ctx.request_id.as_str());
     let mut tx = state.pool.begin().await?;
     sqlx::query("INSERT INTO tokens (token_id, actor_id, name, token_hash, scopes_json, project_allowlist_json, created_at, expires_at, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '{}')")
         .bind(&token_id)
@@ -1538,10 +1554,10 @@ async fn create_token(state: &AppState, args: &TokenCreateArgs) -> Result<Create
         "token",
         &token_id,
         None,
-        &system_id,
+        &event_actor_id,
         "token.created",
-        json!({"actor": args.actor, "scopes": args.scopes, "projects": args.projects}),
-        None,
+        json!({"actor": actor_handle, "scopes": args.scopes, "projects": args.projects}),
+        request_id,
         None,
     )
     .await?;
@@ -1551,6 +1567,83 @@ async fn create_token(state: &AppState, args: &TokenCreateArgs) -> Result<Create
         token: raw,
         token_summary: summary,
         actor,
+    })
+}
+
+async fn authorize_token_create(
+    state: &AppState,
+    ctx: &AuthContext,
+    actor_handle: &str,
+    args: &TokenCreateArgs,
+) -> Result<()> {
+    authorize(&state.pool, ctx, Action::TokenManage, None, None)
+        .await
+        .map_err(anyhow_from_tracker)?;
+    if actor_handle != ctx.actor_handle {
+        return Err(anyhow_from_tracker(IssueTrackerError::Forbidden {
+            required: "own token subject".to_string(),
+        }));
+    }
+    if actor_handle == "system" {
+        return Err(anyhow_from_tracker(IssueTrackerError::Forbidden {
+            required: "system tokens are CLI-only".to_string(),
+        }));
+    }
+    for scope in &args.scopes {
+        ensure_scope(ctx, scope).map_err(anyhow_from_tracker)?;
+        ensure_role_allows_scope(&state.pool, ctx, scope).await?;
+    }
+    if !ctx.project_allowlist.is_empty() {
+        if args.projects.is_empty() {
+            return Err(anyhow_from_tracker(IssueTrackerError::Forbidden {
+                required: "project allowlist cannot exceed issuer allowlist".to_string(),
+            }));
+        }
+        for project in &args.projects {
+            ensure_project_allowed(ctx, project).map_err(anyhow_from_tracker)?;
+        }
+    }
+    Ok(())
+}
+
+async fn ensure_role_allows_scope(pool: &SqlitePool, ctx: &AuthContext, scope: &str) -> Result<()> {
+    if scope == "admin:all" {
+        let role = effective_role(pool, &ctx.actor_id, None).await?;
+        if role.as_deref() == Some("owner") {
+            return Ok(());
+        }
+        return Err(anyhow_from_tracker(IssueTrackerError::Forbidden {
+            required: "owner role for admin:all".to_string(),
+        }));
+    }
+    let Some(action) = action_for_scope(scope) else {
+        return Err(anyhow!("invalid scope: {scope}"));
+    };
+    authorize(pool, ctx, action, None, None)
+        .await
+        .map_err(anyhow_from_tracker)
+}
+
+fn action_for_scope(scope: &str) -> Option<Action> {
+    Some(match scope {
+        "issue:read" | "label:read" | "project:read" => Action::IssueRead,
+        "issue:create" => Action::IssueCreate,
+        "issue:update" => Action::IssueUpdate,
+        "issue:comment" => Action::IssueComment,
+        "issue:status" => Action::IssueStatus,
+        "issue:assign" => Action::IssueAssign,
+        "issue:link" => Action::IssueLink,
+        "issue:archive" => Action::IssueArchive,
+        "label:manage" => Action::LabelManage,
+        "project:manage" => Action::ProjectManage,
+        "config:read" | "config:write" => Action::ConfigWrite,
+        "actor:read" | "actor:manage" => Action::ActorManage,
+        "token:manage" => Action::TokenManage,
+        "import:run" => Action::ImportRun,
+        "export:run" => Action::ExportRun,
+        "event:read" => Action::EventRead,
+        "external:write" => Action::ExternalWrite,
+        _ => return None,
     })
 }
 
@@ -1566,10 +1659,62 @@ async fn list_tokens(pool: &SqlitePool) -> Result<Vec<TokenSummary>> {
     Ok(out)
 }
 
-async fn revoke_token(state: &AppState, token_id: &str) -> Result<TokenSummary> {
+async fn list_tokens_for_http(state: &AppState, ctx: &AuthContext) -> Result<Vec<TokenSummary>> {
+    authorize(&state.pool, ctx, Action::TokenManage, None, None)
+        .await
+        .map_err(anyhow_from_tracker)?;
+    let rows = if can_manage_all_tokens(&state.pool, ctx).await? {
+        sqlx::query("SELECT token_id FROM tokens ORDER BY created_at DESC")
+            .fetch_all(&state.pool)
+            .await?
+    } else {
+        sqlx::query("SELECT token_id FROM tokens WHERE actor_id = ?1 ORDER BY created_at DESC")
+            .bind(&ctx.actor_id)
+            .fetch_all(&state.pool)
+            .await?
+    };
+    let mut out = Vec::new();
+    for row in rows {
+        let token_id: String = row.try_get("token_id")?;
+        out.push(get_token_summary(&state.pool, &token_id).await?);
+    }
+    Ok(out)
+}
+
+async fn can_manage_all_tokens(pool: &SqlitePool, ctx: &AuthContext) -> Result<bool> {
+    Ok(effective_role(pool, &ctx.actor_id, None).await?.as_deref() == Some("owner"))
+}
+
+async fn revoke_token(
+    state: &AppState,
+    token_id: &str,
+    issuer: Option<&AuthContext>,
+) -> Result<TokenSummary> {
+    if let Some(ctx) = issuer {
+        authorize(&state.pool, ctx, Action::TokenManage, None, None)
+            .await
+            .map_err(anyhow_from_tracker)?;
+        if !can_manage_all_tokens(&state.pool, ctx).await? {
+            let owner_actor_id: String =
+                sqlx::query_scalar("SELECT actor_id FROM tokens WHERE token_id = ?1")
+                    .bind(token_id)
+                    .fetch_optional(&state.pool)
+                    .await?
+                    .ok_or_else(|| anyhow!("token not found: {token_id}"))?;
+            if owner_actor_id != ctx.actor_id {
+                return Err(anyhow_from_tracker(IssueTrackerError::Forbidden {
+                    required: "own token".to_string(),
+                }));
+            }
+        }
+    }
     let now = now()?;
     let workspace_id = get_workspace_id(&state.pool).await?;
     let system_id = get_actor_id(&state.pool, "system").await?;
+    let event_actor_id = issuer
+        .map(|ctx| ctx.actor_id.clone())
+        .unwrap_or(system_id.clone());
+    let request_id = issuer.map(|ctx| ctx.request_id.as_str());
     let mut tx = state.pool.begin().await?;
     let result = sqlx::query("UPDATE tokens SET revoked_at = ?1 WHERE token_id = ?2")
         .bind(&now)
@@ -1586,10 +1731,10 @@ async fn revoke_token(state: &AppState, token_id: &str) -> Result<TokenSummary> 
         "token",
         token_id,
         None,
-        &system_id,
+        &event_actor_id,
         "token.revoked",
         json!({"token_id": token_id}),
-        None,
+        request_id,
         None,
     )
     .await?;
