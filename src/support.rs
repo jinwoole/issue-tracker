@@ -227,7 +227,7 @@ pub(crate) fn validate_external(external: &Value) -> Result<()> {
 pub(crate) fn anyhow_from_tracker(err: IssueTrackerError) -> anyhow::Error {
     match err {
         IssueTrackerError::Forbidden { required } => anyhow!("__forbidden__:{required}"),
-        other => anyhow!(other.to_string()),
+        other => anyhow!(other),
     }
 }
 
@@ -236,7 +236,7 @@ pub(crate) fn fts_query(input: &str) -> String {
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
         .map(str::trim)
         .filter(|term| !term.is_empty())
-        .map(|term| format!("{}*", term.replace('"', "")))
+        .map(|term| format!("\"{}\"*", term.replace('"', "\"\"")))
         .collect::<Vec<_>>();
     if terms.is_empty() {
         "\"\"".to_string()

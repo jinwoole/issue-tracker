@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 use anyhow::{anyhow, Context, Result};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -687,10 +689,20 @@ impl From<sqlx::Error> for IssueTrackerError {
 
 impl From<anyhow::Error> for IssueTrackerError {
     fn from(value: anyhow::Error) -> Self {
+        let value = match value.downcast::<IssueTrackerError>() {
+            Ok(err) => return err,
+            Err(value) => value,
+        };
         let message = value.to_string();
         if let Some(required) = message.strip_prefix("__forbidden__:") {
             return Self::Forbidden {
                 required: required.to_string(),
+            };
+        }
+        if let Some((entity, key)) = message.split_once(" not found: ") {
+            return Self::NotFound {
+                entity: entity.to_string(),
+                key: key.to_string(),
             };
         }
         Self::Validation {
@@ -2088,6 +2100,23 @@ async fn validate_create_issue_input(
     ctx: &AuthContext,
     input: &CreateIssueInput,
 ) -> Result<()> {
+    prepare_create_issue_input(state, ctx, input).await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct PreparedCreateIssue {
+    workspace_id: String,
+    project_id: String,
+    project_key: String,
+    assignee_id: Option<String>,
+}
+
+async fn prepare_create_issue_input(
+    state: &AppState,
+    ctx: &AuthContext,
+    input: &CreateIssueInput,
+) -> Result<PreparedCreateIssue> {
     if input.title.trim().is_empty() {
         return Err(anyhow!("title is required"));
     }
@@ -2128,10 +2157,17 @@ async fn validate_create_issue_input(
     )
     .await
     .map_err(anyhow_from_tracker)?;
-    if let Some(handle) = &input.assignee {
-        get_active_actor_id(&state.pool, handle).await?;
-    }
-    Ok(())
+    let assignee_id = if let Some(handle) = &input.assignee {
+        Some(get_active_actor_id(&state.pool, handle).await?)
+    } else {
+        None
+    };
+    Ok(PreparedCreateIssue {
+        workspace_id: get_workspace_id(&state.pool).await?,
+        project_id: project.project_id,
+        project_key: project.key,
+        assignee_id,
+    })
 }
 
 async fn create_issue(
@@ -2139,52 +2175,22 @@ async fn create_issue(
     ctx: &AuthContext,
     input: CreateIssueInput,
 ) -> Result<IssueView> {
-    validate_create_issue_input(state, ctx, &input).await?;
-    if input.title.trim().is_empty() {
-        return Err(anyhow!("title is required"));
-    }
-    if input.body.len() > 1024 * 1024 {
-        return Err(anyhow!("issue.body exceeds 1 MiB"));
-    }
-    let project_key = input
-        .project
-        .clone()
-        .unwrap_or_else(|| state.config.defaults.project.clone());
-    validate_project_key(&project_key)?;
-    ensure_project_allowed(ctx, &project_key).map_err(anyhow_from_tracker)?;
-    if !state
-        .config
-        .statuses
-        .contains_key(&state.config.defaults.status)
-    {
-        return Err(anyhow!("default status is invalid"));
-    }
-    if let Some(priority) = &input.priority {
-        validate_priority(state, priority)?;
-    }
-    if input.labels.len() > 50 {
-        return Err(anyhow!("labels per issue exceeds 50"));
-    }
-    validate_external(&input.external)?;
-    let project = project_lookup(&state.pool, &project_key).await?;
-    authorize(
-        &state.pool,
-        ctx,
-        Action::IssueCreate,
-        Some(&project.project_id),
-        Some(&project.key),
-    )
-    .await
-    .map_err(anyhow_from_tracker)?;
-    let assignee_id = if let Some(handle) = &input.assignee {
-        Some(get_active_actor_id(&state.pool, handle).await?)
-    } else {
-        None
-    };
-    let workspace_id = get_workspace_id(&state.pool).await?;
+    let prepared = prepare_create_issue_input(state, ctx, &input).await?;
+    let mut tx = state.pool.begin().await?;
+    let key = create_issue_tx(state, ctx, input, &prepared, &mut tx).await?;
+    tx.commit().await?;
+    get_issue_view(&state.pool, &key, ctx).await
+}
+
+async fn create_issue_tx(
+    state: &AppState,
+    ctx: &AuthContext,
+    input: CreateIssueInput,
+    prepared: &PreparedCreateIssue,
+    tx: &mut Transaction<'_, sqlx::Sqlite>,
+) -> Result<String> {
     let issue_id = new_id();
     let now = now()?;
-    let mut tx = state.pool.begin().await?;
     let number: i64 = sqlx::query_scalar(
         "UPDATE projects
          SET next_issue_number = next_issue_number + 1, updated_at = ?1
@@ -2192,40 +2198,39 @@ async fn create_issue(
          RETURNING next_issue_number - 1",
     )
     .bind(&now)
-    .bind(&project.project_id)
-    .fetch_one(&mut *tx)
+    .bind(&prepared.project_id)
+    .fetch_one(&mut **tx)
     .await?;
-    let key = format!("{}-{}", project.key, number);
+    let key = format!("{}-{}", prepared.project_key, number);
     sqlx::query("INSERT INTO issues (issue_id, project_id, number, key, title, body, status, priority, assignee_actor_id, reporter_actor_id, created_at, updated_at, metadata_json, external_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13)")
         .bind(&issue_id)
-        .bind(&project.project_id)
+        .bind(&prepared.project_id)
         .bind(number)
         .bind(&key)
         .bind(&input.title)
         .bind(&input.body)
         .bind(&state.config.defaults.status)
         .bind(&input.priority)
-        .bind(&assignee_id)
+        .bind(&prepared.assignee_id)
         .bind(&ctx.actor_id)
         .bind(&now)
         .bind(json_string(&input.metadata)?)
         .bind(json_string(&input.external)?)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     for label in &input.labels {
-        let label_id = ensure_label_tx(&mut tx, &workspace_id, label).await?;
+        let label_id = ensure_label_tx(tx, &prepared.workspace_id, label).await?;
         sqlx::query("INSERT OR IGNORE INTO issue_labels (issue_id, label_id, created_at, created_by_actor_id) VALUES (?1, ?2, ?3, ?4)")
             .bind(&issue_id)
             .bind(label_id)
             .bind(&now)
             .bind(&ctx.actor_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
     }
-    record_event_tx(&mut tx, &workspace_id, Some(&project.project_id), "issue", &issue_id, Some(&issue_id), &ctx.actor_id, "issue.created", json!({"key": key, "title": input.title, "status": state.config.defaults.status, "priority": input.priority}), Some(&ctx.request_id), Some(&input.external)).await?;
-    update_search_tx(&mut tx, &issue_id).await?;
-    tx.commit().await?;
-    get_issue_view(&state.pool, &key, ctx).await
+    record_event_tx(tx, &prepared.workspace_id, Some(&prepared.project_id), "issue", &issue_id, Some(&issue_id), &ctx.actor_id, "issue.created", json!({"key": key, "title": input.title, "status": state.config.defaults.status, "priority": input.priority}), Some(&ctx.request_id), Some(&input.external)).await?;
+    update_search_tx(tx, &issue_id).await?;
+    Ok(key)
 }
 
 async fn update_issue(
@@ -2816,7 +2821,7 @@ async fn link_issue(
     let link_id = new_id();
     let now = now()?;
     let mut tx = state.pool.begin().await?;
-    sqlx::query("INSERT OR IGNORE INTO issue_links (link_id, source_issue_id, target_issue_id, link_type, created_at, created_by_actor_id, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+    let result = sqlx::query("INSERT OR IGNORE INTO issue_links (link_id, source_issue_id, target_issue_id, link_type, created_at, created_by_actor_id, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
         .bind(&link_id)
         .bind(&source.issue_id)
         .bind(&target.issue_id)
@@ -2826,6 +2831,12 @@ async fn link_issue(
         .bind(json_string(&input.metadata)?)
         .execute(&mut *tx)
         .await?;
+    if result.rows_affected() == 0 {
+        return Err(IssueTrackerError::Conflict {
+            message: "issue link already exists".to_string(),
+        }
+        .into());
+    }
     record_event_tx(
         &mut tx,
         &source.workspace_id,
@@ -3056,24 +3067,38 @@ async fn get_comment_view(pool: &SqlitePool, comment_id: &str) -> Result<Comment
 
 async fn list_events(
     pool: &SqlitePool,
+    ctx: &AuthContext,
     issue_id: Option<&str>,
     query: &ListQuery,
 ) -> Result<Page<EventView>> {
     let (limit, offset) = page_params(query)?;
-    let rows = if let Some(issue_id) = issue_id {
-        sqlx::query("SELECT event_id FROM events WHERE issue_id = ?1 ORDER BY created_at ASC LIMIT ?2 OFFSET ?3")
-            .bind(issue_id)
-            .bind(limit + 1)
-            .bind(offset)
-            .fetch_all(pool)
-            .await?
+    let mut qb = QueryBuilder::new("SELECT e.event_id FROM events e");
+    if !ctx.project_allowlist.is_empty() {
+        qb.push(" LEFT JOIN projects p ON p.project_id = e.project_id");
+    }
+    qb.push(" WHERE 1=1");
+    if let Some(issue_id) = issue_id {
+        qb.push(" AND e.issue_id = ").push_bind(issue_id);
     } else {
-        sqlx::query("SELECT event_id FROM events ORDER BY created_at DESC LIMIT ?1 OFFSET ?2")
-            .bind(limit + 1)
-            .bind(offset)
-            .fetch_all(pool)
-            .await?
-    };
+        if !ctx.project_allowlist.is_empty() {
+            qb.push(" AND p.key IN (");
+            let mut separated = qb.separated(", ");
+            for project in &ctx.project_allowlist {
+                separated.push_bind(project);
+            }
+            separated.push_unseparated(")");
+        }
+    }
+    if issue_id.is_some() {
+        qb.push(" ORDER BY e.created_at ASC");
+    } else {
+        qb.push(" ORDER BY e.created_at DESC");
+    }
+    qb.push(" LIMIT ")
+        .push_bind(limit + 1)
+        .push(" OFFSET ")
+        .push_bind(offset);
+    let rows = qb.build().fetch_all(pool).await?;
     let (rows, next_cursor) = trim_page(rows, limit, offset);
     let mut items = Vec::new();
     for row in rows {
@@ -3457,22 +3482,32 @@ async fn import_run(state: &AppState, file: &Path) -> Result<Value> {
         project_allowlist: HashSet::new(),
         external: json!({}),
     };
+    let mut prepared = Vec::with_capacity(items.len());
     for issue in &items {
-        validate_create_issue_input(state, &system, issue).await?;
+        prepared.push(prepare_create_issue_input(state, &system, issue).await?);
     }
     let mut created = 0;
-    for issue in items {
-        create_issue(state, &system, issue).await?;
+    let mut tx = state.pool.begin().await?;
+    for (issue, prepared) in items.into_iter().zip(prepared.iter()) {
+        create_issue_tx(state, &system, issue, prepared, &mut tx).await?;
         created += 1;
     }
-    record_system_event(
-        state,
-        "import.completed",
+    let workspace_id = get_workspace_id(&state.pool).await?;
+    record_event_tx(
+        &mut tx,
+        &workspace_id,
+        None,
         "import",
         "run",
+        None,
+        &system.actor_id,
+        "import.completed",
         json!({"created": created}),
+        Some(&system.request_id),
+        None,
     )
     .await?;
+    tx.commit().await?;
     Ok(json!({"created": created}))
 }
 

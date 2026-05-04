@@ -451,8 +451,11 @@ async fn http_list_events(
     headers: HeaderMap,
     Query(query): Query<ListQuery>,
 ) -> HttpResult<Page<EventView>> {
-    let _ctx = require_auth(&state, &headers, "event:read").await?;
-    Ok(Json(list_events(&state.pool, None, &query).await?))
+    let ctx = require_auth(&state, &headers, "event:read").await?;
+    authorize(&state.pool, &ctx, Action::EventRead, None, None)
+        .await
+        .map_err(anyhow_from_tracker)?;
+    Ok(Json(list_events(&state.pool, &ctx, None, &query).await?))
 }
 
 async fn http_list_issue_events(
@@ -465,7 +468,7 @@ async fn http_list_issue_events(
     let issue = issue_lookup(&state.pool, &issue_key).await?;
     ensure_project_allowed(&ctx, &issue.project_key)?;
     Ok(Json(
-        list_events(&state.pool, Some(&issue.issue_id), &query).await?,
+        list_events(&state.pool, &ctx, Some(&issue.issue_id), &query).await?,
     ))
 }
 
@@ -528,14 +531,17 @@ async fn http_import_run(
 ) -> HttpResult<Value> {
     let ctx = require_auth(&state, &headers, "import:run").await?;
     let items = parse_http_import_items(input)?;
+    let mut prepared = Vec::with_capacity(items.len());
     for item in &items {
-        validate_create_issue_input(&state, &ctx, item).await?;
+        prepared.push(prepare_create_issue_input(&state, &ctx, item).await?);
     }
     let mut created = 0;
-    for issue in items {
-        create_issue(&state, &ctx, issue).await?;
+    let mut tx = state.pool.begin().await?;
+    for (issue, prepared) in items.into_iter().zip(prepared.iter()) {
+        create_issue_tx(&state, &ctx, issue, prepared, &mut tx).await?;
         created += 1;
     }
+    tx.commit().await?;
     Ok(Json(json!({"created": created})))
 }
 

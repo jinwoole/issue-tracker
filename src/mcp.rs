@@ -60,6 +60,10 @@ pub(crate) async fn serve_mcp_stdio(state: AppState, args: &McpArgs) -> Result<(
             "prompts/list" => {
                 json!({"jsonrpc": "2.0", "id": id, "result": {"prompts": mcp_prompts()}})
             }
+            "prompts/get" => match mcp_prompt_get(params) {
+                Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                Err(err) => mcp_error(id, -32602, err.to_string()),
+            },
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let arguments = params
@@ -100,13 +104,13 @@ fn mcp_error(id: Value, code: i64, message: String) -> Value {
 
 fn mcp_tools() -> Value {
     json!([
-        {"name": "issue.search", "description": "Search issues"},
-        {"name": "issue.get", "description": "Get an issue"},
-        {"name": "issue.create", "description": "Create an issue"},
-        {"name": "issue.update", "description": "Update an issue"},
-        {"name": "issue.change_status", "description": "Change issue status"},
-        {"name": "issue.comment", "description": "Add a comment"},
-        {"name": "issue.set_external", "description": "Set external correlation"}
+        {"name": "issue.search", "description": "Search issues", "inputSchema": mcp_schema_issue_search()},
+        {"name": "issue.get", "description": "Get an issue", "inputSchema": mcp_schema_issue_get()},
+        {"name": "issue.create", "description": "Create an issue", "inputSchema": mcp_schema_issue_create()},
+        {"name": "issue.update", "description": "Update an issue", "inputSchema": mcp_schema_issue_update()},
+        {"name": "issue.change_status", "description": "Change issue status", "inputSchema": mcp_schema_issue_status()},
+        {"name": "issue.comment", "description": "Add a comment", "inputSchema": mcp_schema_issue_comment()},
+        {"name": "issue.set_external", "description": "Set external correlation", "inputSchema": mcp_schema_issue_external()}
     ])
 }
 
@@ -129,6 +133,158 @@ fn mcp_prompts() -> Value {
         {"name": "summarize_project", "arguments": [{"name": "project", "required": true}, {"name": "status", "required": false}]},
         {"name": "write_status_update", "arguments": [{"name": "project", "required": true}, {"name": "from", "required": false}, {"name": "to", "required": false}]}
     ])
+}
+
+fn mcp_prompt_get(params: Value) -> Result<Value> {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("prompt name is required"))?;
+    let arguments = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let text = match name {
+        "triage_issue" => {
+            let issue_key = arguments
+                .get("issue_key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("issue_key is required"))?;
+            format!("Review issue {issue_key}. Summarize the problem, assess priority, identify useful labels, and propose the next action.")
+        }
+        "summarize_project" => {
+            let project = arguments
+                .get("project")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("project is required"))?;
+            let status = arguments
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("any");
+            format!("Summarize project {project} issues with status {status}. Highlight blockers, recent movement, and recommended follow-up.")
+        }
+        "write_status_update" => {
+            let from = arguments
+                .get("from")
+                .and_then(Value::as_str)
+                .unwrap_or("the previous update");
+            let to = arguments.get("to").and_then(Value::as_str).unwrap_or("now");
+            format!("Write a concise issue-tracker status update covering changes from {from} to {to}, including completed work, current risks, and next steps.")
+        }
+        _ => return Err(anyhow!("unknown prompt: {name}")),
+    };
+    Ok(json!({
+        "description": name,
+        "messages": [{
+            "role": "user",
+            "content": {"type": "text", "text": text}
+        }]
+    }))
+}
+
+fn mcp_schema_issue_search() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "project": {"type": "string"},
+            "q": {"type": "string"},
+            "status": {"type": "array", "items": {"type": "string"}},
+            "labels": {"type": "array", "items": {"type": "string"}},
+            "assignee": {"type": "string"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+        },
+        "additionalProperties": false
+    })
+}
+
+fn mcp_schema_issue_get() -> Value {
+    json!({
+        "type": "object",
+        "required": ["key"],
+        "properties": {
+            "key": {"type": "string"},
+            "include_comments": {"type": "boolean"},
+            "include_events": {"type": "boolean"}
+        },
+        "additionalProperties": false
+    })
+}
+
+fn mcp_schema_issue_create() -> Value {
+    json!({
+        "type": "object",
+        "required": ["title"],
+        "properties": {
+            "project": {"type": "string"},
+            "title": {"type": "string"},
+            "body": {"type": "string"},
+            "priority": {"type": "string"},
+            "labels": {"type": "array", "items": {"type": "string"}},
+            "assignee": {"type": "string"},
+            "metadata": {"type": "object"},
+            "external": {"type": "object"}
+        },
+        "additionalProperties": false
+    })
+}
+
+fn mcp_schema_issue_update() -> Value {
+    json!({
+        "type": "object",
+        "required": ["key"],
+        "properties": {
+            "key": {"type": "string"},
+            "title": {"type": "string"},
+            "body": {"type": "string"},
+            "priority": {"type": ["string", "null"]},
+            "assignee": {"type": ["string", "null"]},
+            "metadata": {"type": "object"}
+        },
+        "additionalProperties": false
+    })
+}
+
+fn mcp_schema_issue_status() -> Value {
+    json!({
+        "type": "object",
+        "required": ["key", "status"],
+        "properties": {
+            "key": {"type": "string"},
+            "status": {"type": "string"},
+            "reason": {"type": "string"}
+        },
+        "additionalProperties": false
+    })
+}
+
+fn mcp_schema_issue_comment() -> Value {
+    json!({
+        "type": "object",
+        "required": ["key", "body"],
+        "properties": {
+            "key": {"type": "string"},
+            "body": {"type": "string"},
+            "metadata": {"type": "object"},
+            "external": {"type": "object"}
+        },
+        "additionalProperties": false
+    })
+}
+
+fn mcp_schema_issue_external() -> Value {
+    json!({
+        "type": "object",
+        "required": ["key"],
+        "properties": {
+            "key": {"type": "string"},
+            "run_id": {"type": "string"},
+            "trace_id": {"type": "string"},
+            "pr_number": {"type": "integer"},
+            "pr_url": {"type": "string"},
+            "url": {"type": "string"}
+        },
+        "additionalProperties": true
+    })
 }
 
 fn mcp_issue_query_from_uri(uri: &str) -> Result<ListQuery> {
@@ -319,7 +475,7 @@ async fn mcp_resource_read(state: &AppState, ctx: &AuthContext, uri: &str) -> Re
             .map_err(anyhow_from_tracker)?;
             let query = ListQuery::default_for_resource();
             return Ok(
-                json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&list_events(&state.pool, Some(&issue.issue_id), &query).await?)?}]}),
+                json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&list_events(&state.pool, ctx, Some(&issue.issue_id), &query).await?)?}]}),
             );
         }
         let key = key.split('/').next().unwrap_or(key);

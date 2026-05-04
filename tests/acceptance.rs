@@ -575,6 +575,63 @@ async fn authz_enforces_roles_project_allowlists_and_disabled_actors() {
     server.wait().ok();
 }
 
+#[tokio::test]
+async fn event_listing_respects_project_allowlists() {
+    let tmp = TempDir::new().unwrap();
+    let workspace = workspace_arg(tmp.path());
+    init_workspace(&workspace);
+    create_actor(&workspace, "limited");
+    create_project(&workspace, "APP");
+
+    let system = create_token(
+        &workspace,
+        "system",
+        &["issue:read", "issue:create", "event:read"],
+        &[],
+    );
+    let limited = create_token(&workspace, "limited", &["event:read"], &["CORE"]);
+
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let mut server = spawn_server(&workspace, &addr);
+    wait_ready(port, &mut server).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+
+    for (project, title) in [("APP", "APP secret"), ("CORE", "CORE visible")] {
+        client
+            .post(format!("{base}/api/v1/issues"))
+            .bearer_auth(&system)
+            .json(&json!({"project": project, "title": title, "external": {"run_id": project}}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+
+    let events: Value = client
+        .get(format!("{base}/api/v1/events"))
+        .bearer_auth(&limited)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items = events["items"].as_array().unwrap();
+    assert!(items.iter().any(|event| event["project"] == "CORE"));
+    assert!(!items.iter().any(|event| event["project"] == "APP"));
+    assert!(!items
+        .iter()
+        .any(|event| event["external"]["run_id"] == "APP"));
+
+    server.kill().ok();
+    server.wait().ok();
+}
+
 #[test]
 fn mcp_requires_explicit_actor_and_returns_json_rpc_errors() {
     let tmp = TempDir::new().unwrap();
@@ -647,6 +704,64 @@ fn mcp_requires_explicit_actor_and_returns_json_rpc_errors() {
     assert_eq!(response["id"], 2);
     assert_eq!(response["error"]["code"], -32601);
     assert!(response.get("result").is_none());
+
+    let mut child = bin()
+        .args([
+            "--workspace",
+            &workspace,
+            "mcp",
+            "--stdio",
+            "--actor",
+            "system",
+            "--scope",
+            "issue:read",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{{}}}}"
+        )
+        .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["id"], 3);
+    assert!(response["result"]["tools"][0]["inputSchema"].is_object());
+
+    let mut child = bin()
+        .args([
+            "--workspace",
+            &workspace,
+            "mcp",
+            "--stdio",
+            "--actor",
+            "system",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"prompts/get\",\"params\":{{\"name\":\"triage_issue\",\"arguments\":{{\"issue_key\":\"CORE-1\"}}}}}}"
+        )
+        .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["id"], 4);
+    assert_eq!(response["result"]["messages"][0]["role"], "user");
+    assert!(response["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("CORE-1"));
 }
 
 #[tokio::test]
@@ -683,6 +798,25 @@ async fn openapi_documents_real_methods_and_scopes() {
     assert!(openapi["components"]["schemas"]["CreateTokenInput"].is_object());
     assert!(openapi["components"]["schemas"]["PaginationQuery"].is_object());
     assert!(openapi["components"]["schemas"]["ErrorResponse"].is_object());
+    assert!(openapi["paths"]["/api/v1/issues"]["post"]["requestBody"].is_object());
+    assert!(openapi["paths"]["/api/v1/issues"]["get"]["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|param| param["name"] == "q" && param["in"] == "query"));
+    assert!(
+        openapi["paths"]["/api/v1/issues/{issue_key}"]["get"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|param| param["name"] == "issue_key" && param["in"] == "path")
+    );
+    assert!(
+        openapi["paths"]["/api/v1/issues"]["post"]["responses"]["200"]["content"]
+            ["application/json"]["schema"]
+            .is_object()
+    );
+    assert!(openapi["paths"]["/api/v1/issues"]["post"]["responses"]["404"].is_object());
 
     server.kill().ok();
     server.wait().ok();
@@ -912,6 +1046,67 @@ async fn invalid_cursor_sort_and_import_payloads_fail_loudly() {
 }
 
 #[tokio::test]
+async fn import_run_rolls_back_database_errors() {
+    let tmp = TempDir::new().unwrap();
+    let workspace = workspace_arg(tmp.path());
+    init_workspace(&workspace);
+    create_actor(&workspace, "worker");
+    let token = create_token(
+        &workspace,
+        "worker",
+        &["issue:read", "issue:create", "import:run"],
+        &["CORE"],
+    );
+
+    let db_path = tmp.path().join(".issue-tracker/issue-tracker.sqlite");
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    conn.execute(
+        "CREATE TRIGGER fail_import_issue BEFORE INSERT ON issues
+         WHEN NEW.title = 'Boom'
+         BEGIN
+           SELECT RAISE(FAIL, 'boom');
+         END",
+        [],
+    )
+    .unwrap();
+
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let mut server = spawn_server(&workspace, &addr);
+    wait_ready(port, &mut server).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+
+    let response = client
+        .post(format!("{base}/api/v1/import/run"))
+        .bearer_auth(&token)
+        .json(&json!({"items": [
+            {"project": "CORE", "title": "Created before boom"},
+            {"project": "CORE", "title": "Boom"}
+        ]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let page: Value = client
+        .get(format!("{base}/api/v1/issues"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page["items"].as_array().unwrap().len(), 0);
+
+    server.kill().ok();
+    server.wait().ok();
+}
+
+#[tokio::test]
 async fn allowlist_filtering_happens_before_pagination() {
     let tmp = TempDir::new().unwrap();
     let workspace = workspace_arg(tmp.path());
@@ -1041,7 +1236,9 @@ async fn search_uses_indexed_issue_content_and_labels() {
     client
         .post(format!("{base}/api/v1/issues"))
         .bearer_auth(&token)
-        .json(&json!({"project": "CORE", "title": "Plain title", "labels": ["bug"]}))
+        .json(
+            &json!({"project": "CORE", "title": "Plain title", "labels": ["bug", "needs-triage"]}),
+        )
         .send()
         .await
         .unwrap()
@@ -1061,6 +1258,124 @@ async fn search_uses_indexed_issue_content_and_labels() {
         .unwrap();
     assert_eq!(page["items"].as_array().unwrap().len(), 1);
     assert_eq!(page["items"][0]["key"], "CORE-1");
+
+    let page: Value = client
+        .get(format!("{base}/api/v1/issues?q=needs-triage"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["key"], "CORE-1");
+
+    server.kill().ok();
+    server.wait().ok();
+}
+
+#[tokio::test]
+async fn duplicate_issue_link_does_not_record_phantom_event() {
+    let tmp = TempDir::new().unwrap();
+    let workspace = workspace_arg(tmp.path());
+    init_workspace(&workspace);
+    create_actor(&workspace, "worker");
+    let token = create_token(
+        &workspace,
+        "worker",
+        &["issue:read", "issue:create", "issue:link", "event:read"],
+        &["CORE"],
+    );
+
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let mut server = spawn_server(&workspace, &addr);
+    wait_ready(port, &mut server).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+
+    for title in ["Source", "Target"] {
+        client
+            .post(format!("{base}/api/v1/issues"))
+            .bearer_auth(&token)
+            .json(&json!({"project": "CORE", "title": title}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+
+    client
+        .post(format!("{base}/api/v1/issues/CORE-1/links"))
+        .bearer_auth(&token)
+        .json(&json!({"target": "CORE-2", "link_type": "relates_to"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let duplicate = client
+        .post(format!("{base}/api/v1/issues/CORE-1/links"))
+        .bearer_auth(&token)
+        .json(&json!({"target": "CORE-2", "link_type": "relates_to"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+
+    let events: Value = client
+        .get(format!("{base}/api/v1/issues/CORE-1/events"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let linked = events["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["action"] == "issue.linked")
+        .count();
+    assert_eq!(linked, 1);
+
+    server.kill().ok();
+    server.wait().ok();
+}
+
+#[tokio::test]
+async fn missing_issue_returns_not_found() {
+    let tmp = TempDir::new().unwrap();
+    let workspace = workspace_arg(tmp.path());
+    init_workspace(&workspace);
+    create_actor(&workspace, "worker");
+    let token = create_token(&workspace, "worker", &["issue:read"], &["CORE"]);
+
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let mut server = spawn_server(&workspace, &addr);
+    wait_ready(port, &mut server).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+
+    let response = client
+        .get(format!("{base}/api/v1/issues/CORE-404"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["code"],
+        "not_found"
+    );
 
     server.kill().ok();
     server.wait().ok();
