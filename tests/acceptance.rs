@@ -3,9 +3,25 @@ mod common;
 use common::*;
 use reqwest::StatusCode;
 use serde_json::{json, Value};
-use std::io::Write;
-use std::process::Stdio;
 use tempfile::TempDir;
+
+async fn mcp_post(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let response = client
+        .post(format!("{base}/mcp"))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.json::<Value>().await.unwrap();
+    (status, body)
+}
 
 #[test]
 fn cli_initializes_workspace_creates_actors_tokens_and_keeps_raw_tokens_out_of_db() {
@@ -632,136 +648,202 @@ async fn event_listing_respects_project_allowlists() {
     server.wait().ok();
 }
 
-#[test]
-fn mcp_requires_explicit_actor_and_returns_json_rpc_errors() {
+#[tokio::test]
+async fn serve_exposes_http_mcp_and_returns_json_rpc_errors() {
     let tmp = TempDir::new().unwrap();
     let workspace = workspace_arg(tmp.path());
     init_workspace(&workspace);
-
-    let output = bin()
-        .args(["--workspace", &workspace, "mcp", "--stdio"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("MCP actor is required"));
-
-    let mut child = bin()
-        .args([
-            "--workspace",
-            &workspace,
-            "mcp",
-            "--stdio",
-            "--actor",
-            "system",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let stdin = child.stdin.as_mut().unwrap();
-        writeln!(
-            stdin,
-            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"missing\",\"params\":{{}}}}"
-        )
-        .unwrap();
-    }
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    create_actor(&workspace, "worker");
+    create_actor(&workspace, "reader");
+    let worker = create_token(
+        &workspace,
+        "worker",
+        &[
+            "issue:read",
+            "issue:create",
+            "issue:comment",
+            "issue:status",
+            "event:read",
+            "external:write",
+        ],
+        &["CORE"],
     );
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let reader = create_token(&workspace, "reader", &["issue:read"], &["CORE"]);
+
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let mut server = spawn_server(&workspace, &addr);
+    wait_ready(port, &mut server).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+
+    let get = client.get(format!("{base}/mcp")).send().await.unwrap();
+    assert_eq!(get.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    let bad_origin = client
+        .post(format!("{base}/mcp"))
+        .bearer_auth(&worker)
+        .header("Origin", "https://evil.example")
+        .json(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+    let (status, response) = mcp_post(
+        &client,
+        &base,
+        &worker,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(response["jsonrpc"], "2.0");
     assert_eq!(response["id"], 1);
+    assert_eq!(response["result"]["serverInfo"]["name"], "issue-tracker");
+
+    let (_, response) = mcp_post(
+        &client,
+        &base,
+        &worker,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "missing", "params": {}}),
+    )
+    .await;
     assert_eq!(response["error"]["code"], -32601);
-    assert!(response.get("result").is_none());
 
-    let mut child = bin()
-        .args([
-            "--workspace",
-            &workspace,
-            "mcp",
-            "--stdio",
-            "--actor",
-            "system",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let stdin = child.stdin.as_mut().unwrap();
-        writeln!(
-            stdin,
-            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"missing.tool\",\"arguments\":{{}}}}}}"
-        )
-        .unwrap();
-    }
-    let output = child.wait_with_output().unwrap();
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(response["id"], 2);
+    let (_, response) = mcp_post(
+        &client,
+        &base,
+        &worker,
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "missing.tool", "arguments": {}}}),
+    )
+    .await;
     assert_eq!(response["error"]["code"], -32601);
-    assert!(response.get("result").is_none());
 
-    let mut child = bin()
-        .args([
-            "--workspace",
-            &workspace,
-            "mcp",
-            "--stdio",
-            "--actor",
-            "system",
-            "--scope",
-            "issue:read",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let stdin = child.stdin.as_mut().unwrap();
-        writeln!(
-            stdin,
-            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{{}}}}"
-        )
-        .unwrap();
-    }
-    let output = child.wait_with_output().unwrap();
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(response["id"], 3);
-    assert!(response["result"]["tools"][0]["inputSchema"].is_object());
+    let (_, response) = mcp_post(
+        &client,
+        &base,
+        &worker,
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}}),
+    )
+    .await;
+    let tool_names: Vec<&str> = response["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(tool_names.contains(&"issue.create"));
+    assert!(response["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|tool| tool["annotations"]["requiredScope"].is_string()));
 
-    let mut child = bin()
-        .args([
-            "--workspace",
-            &workspace,
-            "mcp",
-            "--stdio",
-            "--actor",
-            "system",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let stdin = child.stdin.as_mut().unwrap();
-        writeln!(
-            stdin,
-            "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"prompts/get\",\"params\":{{\"name\":\"triage_issue\",\"arguments\":{{\"issue_key\":\"CORE-1\"}}}}}}"
-        )
-        .unwrap();
-    }
-    let output = child.wait_with_output().unwrap();
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(response["id"], 4);
-    assert_eq!(response["result"]["messages"][0]["role"], "user");
-    assert!(response["result"]["messages"][0]["content"]["text"]
+    let (_, response) = mcp_post(
+        &client,
+        &base,
+        &reader,
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}}),
+    )
+    .await;
+    let reader_tools: Vec<&str> = response["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(reader_tools.contains(&"issue.search"));
+    assert!(reader_tools.contains(&"issue.get"));
+    assert!(!reader_tools.contains(&"issue.create"));
+
+    let (_, response) = mcp_post(
+        &client,
+        &base,
+        &reader,
+        json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "issue.create", "arguments": {"project": "CORE", "title": "Denied"}}}),
+    )
+    .await;
+    assert_eq!(response["error"]["data"]["code"], "forbidden");
+
+    let (_, created) = mcp_post(
+        &client,
+        &base,
+        &worker,
+        json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "issue.create", "arguments": {"project": "CORE", "title": "MCP issue", "labels": ["bug", "needs-triage"]}}}),
+    )
+    .await;
+    assert_eq!(created["result"]["structuredContent"]["key"], "CORE-1");
+    assert!(created["result"]["content"][0]["text"]
         .as_str()
         .unwrap()
         .contains("CORE-1"));
+
+    let (_, comment) = mcp_post(
+        &client,
+        &base,
+        &worker,
+        json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "issue.comment", "arguments": {"key": "CORE-1", "body": "MCP comment"}}}),
+    )
+    .await;
+    assert_eq!(
+        comment["result"]["structuredContent"]["body"],
+        "MCP comment"
+    );
+
+    let (_, status) = mcp_post(
+        &client,
+        &base,
+        &worker,
+        json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "issue.change_status", "arguments": {"key": "CORE-1", "status": "done", "reason": "verified"}}}),
+    )
+    .await;
+    assert_eq!(status["result"]["structuredContent"]["status"], "done");
+
+    let (_, issue) = mcp_post(
+        &client,
+        &base,
+        &worker,
+        json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "issue.get", "arguments": {"key": "CORE-1", "include_comments": true, "include_events": true}}}),
+    )
+    .await;
+    assert_eq!(issue["result"]["structuredContent"]["key"], "CORE-1");
+    assert_eq!(
+        issue["result"]["structuredContent"]["comments"]["items"][0]["body"],
+        "MCP comment"
+    );
+    assert!(issue["result"]["structuredContent"]["events"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["action"] == "issue.status_changed"));
+
+    let (_, search) = mcp_post(
+        &client,
+        &base,
+        &worker,
+        json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "issue.search", "arguments": {"project": "CORE", "status": ["done", "blocked"], "labels": ["bug", "needs-triage"], "limit": 10}}}),
+    )
+    .await;
+    assert_eq!(
+        search["result"]["structuredContent"]["items"][0]["key"],
+        "CORE-1"
+    );
+
+    let (_, prompt) = mcp_post(
+        &client,
+        &base,
+        &worker,
+        json!({"jsonrpc": "2.0", "id": 12, "method": "prompts/get", "params": {"name": "triage_issue", "arguments": {"issue_key": "CORE-1"}}}),
+    )
+    .await;
+    assert!(prompt["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("CORE-1"));
+
+    server.kill().ok();
+    server.wait().ok();
 }
 
 #[tokio::test]
@@ -1161,56 +1243,108 @@ async fn allowlist_filtering_happens_before_pagination() {
     server.wait().ok();
 }
 
-#[test]
-fn mcp_rejects_disabled_actors_and_protects_privileged_resources() {
+#[tokio::test]
+async fn http_mcp_rejects_disabled_revoked_and_expired_tokens() {
     let tmp = TempDir::new().unwrap();
     let workspace = workspace_arg(tmp.path());
     init_workspace(&workspace);
     create_actor(&workspace, "disabled");
+    create_actor(&workspace, "revoked");
+    create_actor(&workspace, "expired");
 
+    let disabled = create_token(
+        &workspace,
+        "disabled",
+        &["issue:read", "config:read"],
+        &["CORE"],
+    );
     disable_actor(&workspace, "disabled");
 
-    let output = bin()
+    let revoked_output = bin()
         .args([
             "--workspace",
             &workspace,
-            "mcp",
-            "--stdio",
+            "--json",
+            "token",
+            "create",
             "--actor",
-            "disabled",
-        ])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("disabled"));
-
-    let mut child = bin()
-        .args([
-            "--workspace",
-            &workspace,
-            "mcp",
-            "--stdio",
-            "--actor",
-            "system",
+            "revoked",
+            "--name",
+            "revoked",
             "--scope",
             "issue:read",
         ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
+        .output()
         .unwrap();
-    {
-        let stdin = child.stdin.as_mut().unwrap();
-        writeln!(
-            stdin,
-            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{{\"uri\":\"issue-tracker://config\"}}}}"
-        )
+    assert!(
+        revoked_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&revoked_output.stderr)
+    );
+    let revoked_created: Value = serde_json::from_slice(&revoked_output.stdout).unwrap();
+    let revoked = revoked_created["token"].as_str().unwrap().to_string();
+    let revoked_id = revoked_created["token_summary"]["id"].as_str().unwrap();
+    let revoke = bin()
+        .args(["--workspace", &workspace, "token", "revoke", revoked_id])
+        .output()
         .unwrap();
+    assert!(
+        revoke.status.success(),
+        "{}",
+        String::from_utf8_lossy(&revoke.stderr)
+    );
+
+    let expired_output = bin()
+        .args([
+            "--workspace",
+            &workspace,
+            "--json",
+            "token",
+            "create",
+            "--actor",
+            "expired",
+            "--name",
+            "expired",
+            "--scope",
+            "issue:read",
+            "--expires-in=-1m",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        expired_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&expired_output.stderr)
+    );
+    let expired = serde_json::from_slice::<Value>(&expired_output.stdout).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let mut server = spawn_server(&workspace, &addr);
+    wait_ready(port, &mut server).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+
+    for (token, expected) in [
+        (&disabled, StatusCode::FORBIDDEN),
+        (&revoked, StatusCode::UNAUTHORIZED),
+        (&expired, StatusCode::UNAUTHORIZED),
+    ] {
+        let response = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth(token)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
     }
-    let output = child.wait_with_output().unwrap();
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(response["error"]["code"], -32000);
-    assert!(response["result"].is_null());
+
+    server.kill().ok();
+    server.wait().ok();
 }
 
 #[tokio::test]

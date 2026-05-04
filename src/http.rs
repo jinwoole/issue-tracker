@@ -1,8 +1,10 @@
 use super::*;
 
-pub(crate) async fn serve_http(state: AppState, addr: SocketAddr) -> Result<()> {
+pub(crate) async fn serve_http(mut state: AppState, addr: SocketAddr) -> Result<()> {
+    state.bind_addr = Some(addr);
     let state = Arc::new(state);
     let app = Router::new()
+        .route("/mcp", get(http_mcp_get).post(http_mcp_post))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/openapi.json", get(openapi))
@@ -105,6 +107,71 @@ async fn readyz(
 
 async fn openapi() -> Json<Value> {
     Json(openapi_doc())
+}
+
+async fn http_mcp_get() -> impl IntoResponse {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        Json(json!({
+            "error": {
+                "code": "method_not_allowed",
+                "message": "MCP SSE streams are not supported; use POST /mcp",
+                "details": {}
+            }
+        })),
+    )
+}
+
+async fn http_mcp_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(input): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(err) = validate_mcp_origin(&state, &headers) {
+        return err.into_response();
+    }
+    let ctx = match require_auth_any(&state, &headers).await {
+        Ok(ctx) => ctx,
+        Err(err) => return err.into_response(),
+    };
+    Json(handle_mcp_request(&state, &ctx, input).await).into_response()
+}
+
+fn validate_mcp_origin(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> std::result::Result<(), IssueTrackerError> {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return Ok(());
+    };
+    let url = url::Url::parse(origin).map_err(|_| IssueTrackerError::Forbidden {
+        required: "valid Origin header".to_string(),
+    })?;
+    let Some(host) = url.host_str() else {
+        return Err(IssueTrackerError::Forbidden {
+            required: "valid Origin host".to_string(),
+        });
+    };
+    if matches!(host, "localhost" | "127.0.0.1" | "::1") {
+        return Ok(());
+    }
+    if let Some(request_host) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|host| host.split(':').next())
+    {
+        if host == request_host {
+            return Ok(());
+        }
+    }
+    if let Some(addr) = state.bind_addr {
+        if host == addr.ip().to_string() {
+            return Ok(());
+        }
+    }
+    Err(IssueTrackerError::Forbidden {
+        required: "trusted MCP Origin".to_string(),
+    })
 }
 
 async fn http_workspace(

@@ -19,7 +19,7 @@ use sqlx::{QueryBuilder, Row, SqlitePool, Transaction};
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -57,8 +57,6 @@ struct Cli {
     workspace: Option<PathBuf>,
     #[arg(long, global = true, env = "ISSUE_TRACKER_DATABASE_URL")]
     db: Option<PathBuf>,
-    #[arg(long, global = true, env = "ISSUE_TRACKER_ACTOR")]
-    actor: Option<String>,
     #[arg(long, global = true, env = "ISSUE_TRACKER_TOKEN")]
     token: Option<String>,
     #[arg(long, global = true)]
@@ -71,7 +69,6 @@ struct Cli {
 enum Command {
     Init(InitArgs),
     Serve(ServeArgs),
-    Mcp(McpArgs),
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
@@ -113,16 +110,6 @@ struct ServeArgs {
     addr: SocketAddr,
     #[arg(long, default_value_t = false)]
     require_token: bool,
-}
-
-#[derive(Args)]
-struct McpArgs {
-    #[arg(long, default_value_t = true)]
-    stdio: bool,
-    #[arg(long)]
-    actor: Option<String>,
-    #[arg(long = "scope")]
-    scopes: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -302,6 +289,7 @@ struct AppState {
     workspace: WorkspacePaths,
     config: Arc<ConfigFile>,
     secret: Arc<Vec<u8>>,
+    bind_addr: Option<SocketAddr>,
 }
 
 #[derive(Debug, Clone)]
@@ -581,7 +569,11 @@ struct ListQuery {
     q: Option<String>,
     project: Option<String>,
     status: Option<String>,
+    #[serde(default)]
+    statuses: Vec<String>,
     label: Option<String>,
+    #[serde(default)]
+    labels: Vec<String>,
     assignee: Option<String>,
     reporter: Option<String>,
     priority: Option<String>,
@@ -597,7 +589,9 @@ impl ListQuery {
             q: None,
             project: None,
             status: None,
+            statuses: Vec::new(),
             label: None,
+            labels: Vec::new(),
             assignee: None,
             reporter: None,
             priority: None,
@@ -732,13 +726,6 @@ pub async fn run() -> Result<()> {
             }
             let state = load_state(&cli).await?;
             serve_http(state, args.addr).await?;
-        }
-        Command::Mcp(args) => {
-            if !args.stdio {
-                return Err(anyhow!("only --stdio MCP transport is implemented"));
-            }
-            let state = load_state(&cli).await?;
-            serve_mcp_stdio(state, args).await?;
         }
         Command::Config { command } => {
             let paths = workspace_paths(&cli, false)?;
@@ -948,6 +935,7 @@ async fn load_state(cli: &Cli) -> Result<AppState> {
         workspace: paths,
         config,
         secret,
+        bind_addr: None,
     })
 }
 
@@ -1782,6 +1770,15 @@ async fn require_auth(
     headers: &HeaderMap,
     required_scope: &str,
 ) -> std::result::Result<AuthContext, IssueTrackerError> {
+    let ctx = require_auth_any(state, headers).await?;
+    ensure_scope(&ctx, required_scope)?;
+    Ok(ctx)
+}
+
+async fn require_auth_any(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> std::result::Result<AuthContext, IssueTrackerError> {
     let auth = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -1790,7 +1787,6 @@ async fn require_auth(
         .strip_prefix("Bearer ")
         .ok_or(IssueTrackerError::Unauthorized)?;
     let ctx = resolve_token(state, token).await?;
-    ensure_scope(&ctx, required_scope)?;
     tracing::debug!(
         request.id = %ctx.request_id,
         actor.handle = %ctx.actor_handle,
@@ -2921,6 +2917,14 @@ async fn list_issues(
     if let Some(status) = &query.status {
         qb.push(" AND i.status = ").push_bind(status);
     }
+    if !query.statuses.is_empty() {
+        qb.push(" AND i.status IN (");
+        let mut separated = qb.separated(", ");
+        for status in &query.statuses {
+            separated.push_bind(status);
+        }
+        separated.push_unseparated(")");
+    }
     if let Some(priority) = &query.priority {
         qb.push(" AND i.priority = ").push_bind(priority);
     }
@@ -2931,6 +2935,13 @@ async fn list_issues(
         qb.push(" AND ra.handle = ").push_bind(reporter);
     }
     if let Some(label) = &query.label {
+        qb.push(
+            " AND EXISTS (SELECT 1 FROM issue_labels fil JOIN labels fl ON fl.label_id = fil.label_id WHERE fil.issue_id = i.issue_id AND fl.name = ",
+        )
+        .push_bind(label)
+        .push(")");
+    }
+    for label in &query.labels {
         qb.push(
             " AND EXISTS (SELECT 1 FROM issue_labels fil JOIN labels fl ON fl.label_id = fil.label_id WHERE fil.issue_id = i.issue_id AND fl.name = ",
         )

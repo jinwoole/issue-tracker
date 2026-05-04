@@ -81,7 +81,7 @@ CREATE TABLE IF NOT EXISTS identities (
   disabled_at TEXT,
   metadata_json TEXT NOT NULL DEFAULT '{}',
   UNIQUE(provider, subject),
-  CHECK(provider IN ('local', 'api_token', 'mcp_stdio', 'mcp_http', 'system')),
+  CHECK(provider IN ('local', 'api_token', 'mcp_http', 'system')),
   FOREIGN KEY(actor_id) REFERENCES actors(actor_id)
 );
 CREATE TABLE IF NOT EXISTS memberships (
