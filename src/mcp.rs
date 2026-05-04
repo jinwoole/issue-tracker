@@ -63,16 +63,28 @@ pub(crate) async fn handle_mcp_request(
 }
 
 fn mcp_error(id: Value, code: i64, err: anyhow::Error) -> Value {
-    let message = err.to_string();
-    let error_code = if let Some(required) = message.strip_prefix("__forbidden__:") {
-        json!({"code": "forbidden", "required": required})
-    } else if let Some((entity, key)) = message.split_once(" not found: ") {
-        json!({"code": "not_found", "entity": entity, "key": key})
-    } else if message.starts_with("unknown method:") || message.starts_with("unknown tool:") {
-        json!({"code": "not_found"})
-    } else {
-        json!({"code": "validation"})
-    };
+    let internal_message = err.to_string();
+    let (message, error_code) =
+        if let Some(required) = internal_message.strip_prefix("__forbidden__:") {
+            (
+                "forbidden",
+                json!({"code": "forbidden", "required": required}),
+            )
+        } else if let Some((entity, key)) = internal_message.split_once(" not found: ") {
+            (
+                "not found",
+                json!({"code": "not_found", "entity": entity, "key": key}),
+            )
+        } else if internal_message.starts_with("unknown method:")
+            || internal_message.starts_with("unknown tool:")
+        {
+            ("not found", json!({"code": "not_found"}))
+        } else if code == -32602 {
+            ("invalid request", json!({"code": "validation"}))
+        } else {
+            tracing::warn!(error = %internal_message, "MCP request failed");
+            ("request failed", json!({"code": "validation"}))
+        };
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message, "data": error_code}})
 }
 

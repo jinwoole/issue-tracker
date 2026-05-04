@@ -710,6 +710,7 @@ async fn serve_exposes_http_mcp_and_returns_json_rpc_errors() {
     )
     .await;
     assert_eq!(response["error"]["code"], -32601);
+    assert_eq!(response["error"]["message"], "not found");
 
     let (_, response) = mcp_post(
         &client,
@@ -719,6 +720,18 @@ async fn serve_exposes_http_mcp_and_returns_json_rpc_errors() {
     )
     .await;
     assert_eq!(response["error"]["code"], -32601);
+    assert_eq!(response["error"]["message"], "not found");
+
+    let (_, response) = mcp_post(
+        &client,
+        &base,
+        &worker,
+        json!({"jsonrpc": "2.0", "id": 13, "method": "prompts/get", "params": {"name": "triage_issue", "arguments": {}}}),
+    )
+    .await;
+    assert_eq!(response["error"]["code"], -32602);
+    assert_eq!(response["error"]["data"]["code"], "validation");
+    assert_eq!(response["error"]["message"], "invalid request");
 
     let (_, response) = mcp_post(
         &client,
