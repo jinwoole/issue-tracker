@@ -49,7 +49,7 @@ $ issue-tracker token create --actor ci-bot --scope issue:create --scope issue:r
 
 ### 이슈 생성
 ```bash
-curl -X POST http://127.0.0.1:8787/api/v1/issues \
+curl -X POST http://127.0.0.1:8787/api/v1/workspaces/personal/issues \
   -H "Authorization: Bearer <토큰>" \
   -H "Content-Type: application/json" \
   -d '{"title": "테스트 이슈", "body": "상세 내용"}'

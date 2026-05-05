@@ -12,6 +12,7 @@ csv = "1"
 hex = "0.4"
 hmac = "0.12"
 rand = "0.8"
+rmcp = { version = "1.6.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
 schemars = { version = "0.8", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

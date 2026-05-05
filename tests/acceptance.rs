@@ -14,6 +14,7 @@ async fn mcp_post(
     let response = client
         .post(format!("{base}/mcp"))
         .bearer_auth(token)
+        .header("Accept", "application/json, text/event-stream")
         .json(&body)
         .send()
         .await
@@ -21,6 +22,19 @@ async fn mcp_post(
     let status = response.status();
     let body = response.json::<Value>().await.unwrap();
     (status, body)
+}
+
+fn mcp_initialize(id: i64) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "acceptance", "version": "0"}
+        }
+    })
 }
 
 #[test]
@@ -355,12 +369,130 @@ async fn http_token_management_is_limited_to_self_and_cannot_escalate() {
 }
 
 #[tokio::test]
+async fn multi_workspace_routes_scope_issues_users_and_actor_memberships() {
+    let tmp = TempDir::new().unwrap();
+    let workspace = workspace_arg(tmp.path());
+    init_workspace(&workspace);
+    create_actor(&workspace, "outsider");
+
+    let owner_handle = std::env::var("USER").unwrap_or_else(|_| "local".to_string());
+    let owner = create_token(
+        &workspace,
+        &owner_handle,
+        &[
+            "admin:all",
+            "project:manage",
+            "actor:manage",
+            "issue:read",
+            "issue:create",
+            "issue:assign",
+        ],
+        &[],
+    );
+    let outsider = create_token(&workspace, "outsider", &["issue:read"], &[]);
+
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let mut server = spawn_server(&workspace, &addr);
+    wait_ready(port, &mut server).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+
+    let created_workspace: Value = client
+        .post(format!("{base}/api/v1/workspaces"))
+        .bearer_auth(&owner)
+        .json(&json!({"name": "team", "project": "CORE"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created_workspace["name"], "team");
+
+    let actor: Value = client
+        .post(format!("{base}/api/v1/workspaces/team/actors"))
+        .bearer_auth(&owner)
+        .json(&json!({"kind": "agent", "handle": "team-worker", "display_name": "Team Worker"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(actor["user"]["handle"], "team-worker");
+
+    let issue: Value = client
+        .post(format!("{base}/api/v1/workspaces/team/issues"))
+        .bearer_auth(&owner)
+        .json(&json!({
+            "project": "CORE",
+            "title": "Team-scoped issue",
+            "assignee": "team-worker"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(issue["key"], "CORE-1");
+    assert_eq!(issue["assignee"]["handle"], "team-worker");
+    assert_eq!(issue["reporter"]["handle"], owner_handle);
+
+    let default_issues: Value = client
+        .get(format!("{base}/api/v1/workspaces/personal/issues"))
+        .bearer_auth(&owner)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(default_issues["items"].as_array().unwrap().len(), 0);
+
+    let team_issues: Value = client
+        .get(format!("{base}/api/v1/workspaces/team/issues"))
+        .bearer_auth(&owner)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(team_issues["items"].as_array().unwrap().len(), 1);
+
+    let forbidden = client
+        .get(format!("{base}/api/v1/workspaces/team/issues"))
+        .bearer_auth(&outsider)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    server.kill().ok();
+    server.wait().ok();
+}
+
+#[tokio::test]
 async fn http_issue_flow_enforces_bearer_auth_and_records_events() {
     let tmp = TempDir::new().unwrap();
     let workspace = workspace_arg(tmp.path());
 
     init_workspace(&workspace);
     create_actor(&workspace, "worker");
+    create_actor(&workspace, "disabled-assignee");
+    disable_actor(&workspace, "disabled-assignee");
     let output = bin()
         .args([
             "--workspace",
@@ -408,7 +540,7 @@ async fn http_issue_flow_enforces_bearer_auth_and_records_events() {
     let base = format!("http://127.0.0.1:{port}");
 
     let unauth = client
-        .get(format!("{base}/api/v1/issues"))
+        .get(format!("{base}/api/v1/workspaces/personal/issues"))
         .send()
         .await
         .unwrap();
@@ -416,8 +548,25 @@ async fn http_issue_flow_enforces_bearer_auth_and_records_events() {
     let unauth_body: Value = unauth.json().await.unwrap();
     assert_eq!(unauth_body["error"]["code"], "unauthorized");
 
+    let me: Value = client
+        .get(format!("{base}/api/v1/auth/me"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me["actor"]["handle"], "worker");
+    assert_eq!(me["actor"]["status"], "active");
+    assert_eq!(me["token"]["name"], "api");
+    assert_eq!(me["workspace"]["default_project"], "CORE");
+    assert!(me["token"].get("token_hash").is_none());
+
     let created: Value = client
-        .post(format!("{base}/api/v1/issues"))
+        .post(format!("{base}/api/v1/workspaces/personal/issues"))
         .bearer_auth(&token)
         .json(&json!({
             "project": "CORE",
@@ -438,10 +587,42 @@ async fn http_issue_flow_enforces_bearer_auth_and_records_events() {
     assert_eq!(created["key"], "CORE-1");
     assert_eq!(created["status"], "open");
     assert_eq!(created["labels"], json!(["bug"]));
+    assert!(created["assignee"].is_null());
     assert_eq!(created["reporter"]["handle"], "worker");
 
+    for assignee in ["missing-assignee", "disabled-assignee"] {
+        let response = client
+            .post(format!("{base}/api/v1/workspaces/personal/issues"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "project": "CORE",
+                "title": "Invalid assignee",
+                "assignee": assignee
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "validation");
+        assert_eq!(body["error"]["details"]["field"], "assignee");
+    }
+
+    let issues: Value = client
+        .get(format!("{base}/api/v1/workspaces/personal/issues"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(issues["items"].as_array().unwrap().len(), 1);
+
     let issue: Value = client
-        .get(format!("{base}/api/v1/issues/CORE-1"))
+        .get(format!("{base}/api/v1/workspaces/personal/issues/CORE-1"))
         .bearer_auth(&token)
         .send()
         .await
@@ -454,7 +635,9 @@ async fn http_issue_flow_enforces_bearer_auth_and_records_events() {
     assert_eq!(issue["external"]["run_id"], "run_01JABC");
 
     let comment: Value = client
-        .post(format!("{base}/api/v1/issues/CORE-1/comments"))
+        .post(format!(
+            "{base}/api/v1/workspaces/personal/issues/CORE-1/comments"
+        ))
         .bearer_auth(&token)
         .json(&json!({"body": "I reproduced this locally."}))
         .send()
@@ -468,7 +651,9 @@ async fn http_issue_flow_enforces_bearer_auth_and_records_events() {
     assert_eq!(comment["body"], "I reproduced this locally.");
 
     let status: Value = client
-        .post(format!("{base}/api/v1/issues/CORE-1/status"))
+        .post(format!(
+            "{base}/api/v1/workspaces/personal/issues/CORE-1/status"
+        ))
         .bearer_auth(&token)
         .json(&json!({"status": "done", "reason": "fixed"}))
         .send()
@@ -483,7 +668,9 @@ async fn http_issue_flow_enforces_bearer_auth_and_records_events() {
     assert!(status["closed_at"].is_string());
 
     let events: Value = client
-        .get(format!("{base}/api/v1/issues/CORE-1/events"))
+        .get(format!(
+            "{base}/api/v1/workspaces/personal/issues/CORE-1/events"
+        ))
         .bearer_auth(&token)
         .send()
         .await
@@ -502,6 +689,13 @@ async fn http_issue_flow_enforces_bearer_auth_and_records_events() {
     assert!(actions.contains(&"issue.created"));
     assert!(actions.contains(&"comment.created"));
     assert!(actions.contains(&"issue.status_changed"));
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|action| **action == "issue.created")
+            .count(),
+        1
+    );
 
     let openapi: Value = client
         .get(format!("{base}/openapi.json"))
@@ -514,7 +708,8 @@ async fn http_issue_flow_enforces_bearer_auth_and_records_events() {
         .await
         .unwrap();
     assert_eq!(openapi["openapi"], "3.1.0");
-    assert!(openapi["paths"]["/api/v1/issues"].is_object());
+    assert!(openapi["paths"]["/api/v1/workspaces/{workspace}/issues"].is_object());
+    assert!(openapi["paths"]["/api/v1/auth/me"].is_object());
 
     server.kill().ok();
     server.wait().ok();
@@ -559,7 +754,7 @@ async fn authz_enforces_roles_project_allowlists_and_disabled_actors() {
     let base = format!("http://127.0.0.1:{port}");
 
     let role_denied = client
-        .post(format!("{base}/api/v1/issues"))
+        .post(format!("{base}/api/v1/workspaces/personal/issues"))
         .bearer_auth(&limited)
         .json(&json!({"project": "CORE", "title": "Viewer cannot create"}))
         .send()
@@ -572,7 +767,9 @@ async fn authz_enforces_roles_project_allowlists_and_disabled_actors() {
     );
 
     let allowlist_denied = client
-        .get(format!("{base}/api/v1/issues?project=APP"))
+        .get(format!(
+            "{base}/api/v1/workspaces/personal/issues?project=APP"
+        ))
         .bearer_auth(&limited)
         .send()
         .await
@@ -580,7 +777,7 @@ async fn authz_enforces_roles_project_allowlists_and_disabled_actors() {
     assert_eq!(allowlist_denied.status(), StatusCode::FORBIDDEN);
 
     let disabled_denied = client
-        .get(format!("{base}/api/v1/issues"))
+        .get(format!("{base}/api/v1/workspaces/personal/issues"))
         .bearer_auth(&disabled)
         .send()
         .await
@@ -616,7 +813,7 @@ async fn event_listing_respects_project_allowlists() {
 
     for (project, title) in [("APP", "APP secret"), ("CORE", "CORE visible")] {
         client
-            .post(format!("{base}/api/v1/issues"))
+            .post(format!("{base}/api/v1/workspaces/personal/issues"))
             .bearer_auth(&system)
             .json(&json!({"project": project, "title": title, "external": {"run_id": project}}))
             .send()
@@ -627,7 +824,7 @@ async fn event_listing_respects_project_allowlists() {
     }
 
     let events: Value = client
-        .get(format!("{base}/api/v1/events"))
+        .get(format!("{base}/api/v1/workspaces/personal/events"))
         .bearer_auth(&limited)
         .send()
         .await
@@ -683,20 +880,15 @@ async fn serve_exposes_http_mcp_and_returns_json_rpc_errors() {
     let bad_origin = client
         .post(format!("{base}/mcp"))
         .bearer_auth(&worker)
+        .header("Accept", "application/json, text/event-stream")
         .header("Origin", "https://evil.example")
-        .json(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize"}))
+        .json(&mcp_initialize(0))
         .send()
         .await
         .unwrap();
     assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
 
-    let (status, response) = mcp_post(
-        &client,
-        &base,
-        &worker,
-        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
-    )
-    .await;
+    let (status, response) = mcp_post(&client, &base, &worker, mcp_initialize(1)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(response["jsonrpc"], "2.0");
     assert_eq!(response["id"], 1);
@@ -710,7 +902,7 @@ async fn serve_exposes_http_mcp_and_returns_json_rpc_errors() {
     )
     .await;
     assert_eq!(response["error"]["code"], -32601);
-    assert_eq!(response["error"]["message"], "not found");
+    assert_eq!(response["error"]["message"], "missing");
 
     let (_, response) = mcp_post(
         &client,
@@ -746,12 +938,58 @@ async fn serve_exposes_http_mcp_and_returns_json_rpc_errors() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
+    assert!(tool_names.contains(&"actor.me"));
     assert!(tool_names.contains(&"issue.create"));
     assert!(response["result"]["tools"]
         .as_array()
         .unwrap()
         .iter()
-        .all(|tool| tool["annotations"]["requiredScope"].is_string()));
+        .all(|tool| tool["_meta"]["requiredScope"].is_string()));
+
+    let (_, me_tool) = mcp_post(
+        &client,
+        &base,
+        &worker,
+        json!({"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "actor.me", "arguments": {}}}),
+    )
+    .await;
+    assert_eq!(
+        me_tool["result"]["structuredContent"]["actor"]["handle"],
+        "worker"
+    );
+    assert_eq!(
+        me_tool["result"]["structuredContent"]["token"]["name"],
+        "api"
+    );
+    assert!(me_tool["result"]["structuredContent"]["token"]
+        .get("token_hash")
+        .is_none());
+
+    let (_, resources) = mcp_post(
+        &client,
+        &base,
+        &reader,
+        json!({"jsonrpc": "2.0", "id": 15, "method": "resources/list", "params": {}}),
+    )
+    .await;
+    assert!(resources["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|resource| resource["uri"] == "issue-tracker://me"));
+
+    let (_, me_resource) = mcp_post(
+        &client,
+        &base,
+        &reader,
+        json!({"jsonrpc": "2.0", "id": 16, "method": "resources/read", "params": {"uri": "issue-tracker://me"}}),
+    )
+    .await;
+    let me_text = me_resource["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap();
+    let me_resource_json: Value = serde_json::from_str(me_text).unwrap();
+    assert_eq!(me_resource_json["actor"]["handle"], "reader");
 
     let (_, response) = mcp_post(
         &client,
@@ -766,6 +1004,7 @@ async fn serve_exposes_http_mcp_and_returns_json_rpc_errors() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
+    assert!(reader_tools.contains(&"actor.me"));
     assert!(reader_tools.contains(&"issue.search"));
     assert!(reader_tools.contains(&"issue.get"));
     assert!(!reader_tools.contains(&"issue.create"));
@@ -880,11 +1119,12 @@ async fn openapi_documents_real_methods_and_scopes() {
         .unwrap();
     assert_eq!(openapi["openapi"], "3.1.0");
     assert_eq!(
-        openapi["paths"]["/api/v1/issues"]["post"]["x-issue-tracker-required-scopes"],
+        openapi["paths"]["/api/v1/workspaces/{workspace}/issues"]["post"]
+            ["x-issue-tracker-required-scopes"],
         json!(["issue:create"])
     );
     assert_eq!(
-        openapi["paths"]["/api/v1/issues/{issue_key}/comments"]["post"]
+        openapi["paths"]["/api/v1/workspaces/{workspace}/issues/{issue_key}/comments"]["post"]
             ["x-issue-tracker-required-scopes"],
         json!(["issue:comment"])
     );
@@ -893,25 +1133,33 @@ async fn openapi_documents_real_methods_and_scopes() {
     assert!(openapi["components"]["schemas"]["CreateTokenInput"].is_object());
     assert!(openapi["components"]["schemas"]["PaginationQuery"].is_object());
     assert!(openapi["components"]["schemas"]["ErrorResponse"].is_object());
-    assert!(openapi["paths"]["/api/v1/issues"]["post"]["requestBody"].is_object());
-    assert!(openapi["paths"]["/api/v1/issues"]["get"]["parameters"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|param| param["name"] == "q" && param["in"] == "query"));
     assert!(
-        openapi["paths"]["/api/v1/issues/{issue_key}"]["get"]["parameters"]
+        openapi["paths"]["/api/v1/workspaces/{workspace}/issues"]["post"]["requestBody"]
+            .is_object()
+    );
+    assert!(
+        openapi["paths"]["/api/v1/workspaces/{workspace}/issues"]["get"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|param| param["name"] == "q" && param["in"] == "query")
+    );
+    assert!(
+        openapi["paths"]["/api/v1/workspaces/{workspace}/issues/{issue_key}"]["get"]["parameters"]
             .as_array()
             .unwrap()
             .iter()
             .any(|param| param["name"] == "issue_key" && param["in"] == "path")
     );
     assert!(
-        openapi["paths"]["/api/v1/issues"]["post"]["responses"]["200"]["content"]
-            ["application/json"]["schema"]
+        openapi["paths"]["/api/v1/workspaces/{workspace}/issues"]["post"]["responses"]["200"]
+            ["content"]["application/json"]["schema"]
             .is_object()
     );
-    assert!(openapi["paths"]["/api/v1/issues"]["post"]["responses"]["404"].is_object());
+    assert!(
+        openapi["paths"]["/api/v1/workspaces/{workspace}/issues"]["post"]["responses"]["404"]
+            .is_object()
+    );
 
     server.kill().ok();
     server.wait().ok();
@@ -952,7 +1200,7 @@ async fn comment_mutations_enforce_comment_project_authorization() {
     let base = format!("http://127.0.0.1:{port}");
 
     client
-        .post(format!("{base}/api/v1/issues"))
+        .post(format!("{base}/api/v1/workspaces/personal/issues"))
         .bearer_auth(&system)
         .json(&json!({"project": "APP", "title": "Private APP issue"}))
         .send()
@@ -961,7 +1209,9 @@ async fn comment_mutations_enforce_comment_project_authorization() {
         .error_for_status()
         .unwrap();
     let comment: Value = client
-        .post(format!("{base}/api/v1/issues/APP-1/comments"))
+        .post(format!(
+            "{base}/api/v1/workspaces/personal/issues/APP-1/comments"
+        ))
         .bearer_auth(&system)
         .json(&json!({"body": "APP-only detail"}))
         .send()
@@ -975,7 +1225,9 @@ async fn comment_mutations_enforce_comment_project_authorization() {
     let comment_id = comment["id"].as_str().unwrap();
 
     let update = client
-        .patch(format!("{base}/api/v1/comments/{comment_id}"))
+        .patch(format!(
+            "{base}/api/v1/workspaces/personal/comments/{comment_id}"
+        ))
         .bearer_auth(&limited)
         .json(&json!({"body": "cross-project edit"}))
         .send()
@@ -984,7 +1236,9 @@ async fn comment_mutations_enforce_comment_project_authorization() {
     assert_eq!(update.status(), StatusCode::FORBIDDEN);
 
     let archive = client
-        .post(format!("{base}/api/v1/comments/{comment_id}/archive"))
+        .post(format!(
+            "{base}/api/v1/workspaces/personal/comments/{comment_id}/archive"
+        ))
         .bearer_auth(&limited)
         .send()
         .await
@@ -1031,7 +1285,7 @@ async fn external_updates_require_external_scope_not_issue_update_scope() {
     let base = format!("http://127.0.0.1:{port}");
 
     client
-        .post(format!("{base}/api/v1/issues"))
+        .post(format!("{base}/api/v1/workspaces/personal/issues"))
         .bearer_auth(&creator)
         .json(&json!({"project": "CORE", "title": "Needs external refs"}))
         .send()
@@ -1041,7 +1295,9 @@ async fn external_updates_require_external_scope_not_issue_update_scope() {
         .unwrap();
 
     let denied = client
-        .post(format!("{base}/api/v1/issues/CORE-1/external"))
+        .post(format!(
+            "{base}/api/v1/workspaces/personal/issues/CORE-1/external"
+        ))
         .bearer_auth(&updater)
         .json(&json!({"run_id": "run_denied"}))
         .send()
@@ -1050,7 +1306,9 @@ async fn external_updates_require_external_scope_not_issue_update_scope() {
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
 
     let updated: Value = client
-        .post(format!("{base}/api/v1/issues/CORE-1/external"))
+        .post(format!(
+            "{base}/api/v1/workspaces/personal/issues/CORE-1/external"
+        ))
         .bearer_auth(&external)
         .json(&json!({"run_id": "run_allowed"}))
         .send()
@@ -1088,9 +1346,9 @@ async fn invalid_cursor_sort_and_import_payloads_fail_loudly() {
     let base = format!("http://127.0.0.1:{port}");
 
     for url in [
-        format!("{base}/api/v1/issues?cursor=5"),
-        format!("{base}/api/v1/issues?cursor=not-a-cursor"),
-        format!("{base}/api/v1/issues?sort=surprise"),
+        format!("{base}/api/v1/workspaces/personal/issues?cursor=5"),
+        format!("{base}/api/v1/workspaces/personal/issues?cursor=not-a-cursor"),
+        format!("{base}/api/v1/workspaces/personal/issues?sort=surprise"),
     ] {
         let response = client.get(url).bearer_auth(&token).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -1124,7 +1382,7 @@ async fn invalid_cursor_sort_and_import_payloads_fail_loudly() {
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     let page: Value = client
-        .get(format!("{base}/api/v1/issues"))
+        .get(format!("{base}/api/v1/workspaces/personal/issues"))
         .bearer_auth(&token)
         .send()
         .await
@@ -1185,7 +1443,7 @@ async fn import_run_rolls_back_database_errors() {
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     let page: Value = client
-        .get(format!("{base}/api/v1/issues"))
+        .get(format!("{base}/api/v1/workspaces/personal/issues"))
         .bearer_auth(&token)
         .send()
         .await
@@ -1220,7 +1478,7 @@ async fn allowlist_filtering_happens_before_pagination() {
     let base = format!("http://127.0.0.1:{port}");
 
     client
-        .post(format!("{base}/api/v1/issues"))
+        .post(format!("{base}/api/v1/workspaces/personal/issues"))
         .bearer_auth(&system)
         .json(&json!({"project": "APP", "title": "APP issue"}))
         .send()
@@ -1229,7 +1487,7 @@ async fn allowlist_filtering_happens_before_pagination() {
         .error_for_status()
         .unwrap();
     client
-        .post(format!("{base}/api/v1/issues"))
+        .post(format!("{base}/api/v1/workspaces/personal/issues"))
         .bearer_auth(&system)
         .json(&json!({"project": "CORE", "title": "CORE issue"}))
         .send()
@@ -1239,7 +1497,7 @@ async fn allowlist_filtering_happens_before_pagination() {
         .unwrap();
 
     let page: Value = client
-        .get(format!("{base}/api/v1/issues?limit=1"))
+        .get(format!("{base}/api/v1/workspaces/personal/issues?limit=1"))
         .bearer_auth(&limited)
         .send()
         .await
@@ -1341,19 +1599,51 @@ async fn http_mcp_rejects_disabled_revoked_and_expired_tokens() {
     let client = reqwest::Client::new();
     let base = format!("http://127.0.0.1:{port}");
 
-    for (token, expected) in [
-        (&disabled, StatusCode::FORBIDDEN),
-        (&revoked, StatusCode::UNAUTHORIZED),
-        (&expired, StatusCode::UNAUTHORIZED),
+    let disabled_http: Value = client
+        .get(format!("{base}/api/v1/auth/me"))
+        .bearer_auth(&disabled)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(disabled_http["error"]["code"], "forbidden");
+    assert_eq!(
+        disabled_http["error"]["details"]["reason"],
+        "actor_inactive"
+    );
+    assert_eq!(
+        disabled_http["error"]["details"]["actor"]["handle"],
+        "disabled"
+    );
+    assert_eq!(
+        disabled_http["error"]["details"]["actor"]["status"],
+        "disabled"
+    );
+
+    for (token, expected_code) in [
+        (&disabled, "forbidden"),
+        (&revoked, "unauthorized"),
+        (&expired, "unauthorized"),
     ] {
-        let response = client
+        let response: Value = client
             .post(format!("{base}/mcp"))
             .bearer_auth(token)
-            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+            .header("Accept", "application/json, text/event-stream")
+            .json(&mcp_initialize(1))
             .send()
             .await
+            .unwrap()
+            .json()
+            .await
             .unwrap();
-        assert_eq!(response.status(), expected);
+        assert_eq!(response["error"]["data"]["code"], expected_code);
+        if expected_code == "forbidden" {
+            assert_eq!(response["error"]["data"]["reason"], "actor_inactive");
+            assert_eq!(response["error"]["data"]["actor"]["handle"], "disabled");
+            assert_eq!(response["error"]["data"]["actor"]["status"], "disabled");
+        }
     }
 
     server.kill().ok();
@@ -1381,7 +1671,7 @@ async fn search_uses_indexed_issue_content_and_labels() {
     let base = format!("http://127.0.0.1:{port}");
 
     client
-        .post(format!("{base}/api/v1/issues"))
+        .post(format!("{base}/api/v1/workspaces/personal/issues"))
         .bearer_auth(&token)
         .json(
             &json!({"project": "CORE", "title": "Plain title", "labels": ["bug", "needs-triage"]}),
@@ -1393,7 +1683,7 @@ async fn search_uses_indexed_issue_content_and_labels() {
         .unwrap();
 
     let page: Value = client
-        .get(format!("{base}/api/v1/issues?q=bug"))
+        .get(format!("{base}/api/v1/workspaces/personal/issues?q=bug"))
         .bearer_auth(&token)
         .send()
         .await
@@ -1407,7 +1697,9 @@ async fn search_uses_indexed_issue_content_and_labels() {
     assert_eq!(page["items"][0]["key"], "CORE-1");
 
     let page: Value = client
-        .get(format!("{base}/api/v1/issues?q=needs-triage"))
+        .get(format!(
+            "{base}/api/v1/workspaces/personal/issues?q=needs-triage"
+        ))
         .bearer_auth(&token)
         .send()
         .await
@@ -1446,7 +1738,7 @@ async fn duplicate_issue_link_does_not_record_phantom_event() {
 
     for title in ["Source", "Target"] {
         client
-            .post(format!("{base}/api/v1/issues"))
+            .post(format!("{base}/api/v1/workspaces/personal/issues"))
             .bearer_auth(&token)
             .json(&json!({"project": "CORE", "title": title}))
             .send()
@@ -1457,7 +1749,9 @@ async fn duplicate_issue_link_does_not_record_phantom_event() {
     }
 
     client
-        .post(format!("{base}/api/v1/issues/CORE-1/links"))
+        .post(format!(
+            "{base}/api/v1/workspaces/personal/issues/CORE-1/links"
+        ))
         .bearer_auth(&token)
         .json(&json!({"target": "CORE-2", "link_type": "relates_to"}))
         .send()
@@ -1466,7 +1760,9 @@ async fn duplicate_issue_link_does_not_record_phantom_event() {
         .error_for_status()
         .unwrap();
     let duplicate = client
-        .post(format!("{base}/api/v1/issues/CORE-1/links"))
+        .post(format!(
+            "{base}/api/v1/workspaces/personal/issues/CORE-1/links"
+        ))
         .bearer_auth(&token)
         .json(&json!({"target": "CORE-2", "link_type": "relates_to"}))
         .send()
@@ -1475,7 +1771,9 @@ async fn duplicate_issue_link_does_not_record_phantom_event() {
     assert_eq!(duplicate.status(), StatusCode::CONFLICT);
 
     let events: Value = client
-        .get(format!("{base}/api/v1/issues/CORE-1/events"))
+        .get(format!(
+            "{base}/api/v1/workspaces/personal/issues/CORE-1/events"
+        ))
         .bearer_auth(&token)
         .send()
         .await
@@ -1513,7 +1811,7 @@ async fn missing_issue_returns_not_found() {
     let base = format!("http://127.0.0.1:{port}");
 
     let response = client
-        .get(format!("{base}/api/v1/issues/CORE-404"))
+        .get(format!("{base}/api/v1/workspaces/personal/issues/CORE-404"))
         .bearer_auth(&token)
         .send()
         .await
@@ -1552,7 +1850,7 @@ async fn concurrent_issue_create_allocates_unique_sequential_keys() {
     for i in 0..50 {
         let client = client.clone();
         let token = token.clone();
-        let url = format!("{base}/api/v1/issues");
+        let url = format!("{base}/api/v1/workspaces/personal/issues");
         handles.push(tokio::spawn(async move {
             client
                 .post(url)

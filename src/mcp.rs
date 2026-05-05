@@ -1,91 +1,240 @@
 use super::*;
+use rmcp::{
+    model::{
+        AnnotateAble, CallToolRequestParams, CallToolResult, ErrorCode, GetPromptRequestParams,
+        GetPromptResult, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
+        ListToolsResult, Meta, PaginatedRequestParams, Prompt, PromptArgument, PromptMessage,
+        PromptMessageRole, RawResource, RawResourceTemplate, ReadResourceRequestParams,
+        ReadResourceResult, Resource, ResourceContents, ResourceTemplate, ServerCapabilities,
+        ServerInfo, Tool, ToolAnnotations,
+    },
+    service::{RequestContext, RoleServer},
+    transport::streamable_http_server::{
+        session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+    },
+    ErrorData as McpError, ServerHandler,
+};
 
-const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
+pub(crate) struct IssueTrackerMcp {
+    state: Arc<AppState>,
+}
 
-pub(crate) async fn handle_mcp_request(
-    state: &AppState,
-    ctx: &AuthContext,
-    request: Value,
-) -> Value {
-    let id = request.get("id").cloned().unwrap_or(json!(null));
-    let method = request.get("method").and_then(Value::as_str).unwrap_or("");
-    let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+impl IssueTrackerMcp {
+    fn new(state: Arc<AppState>) -> Self {
+        Self { state }
+    }
 
-    match method {
-        "initialize" => json!({"jsonrpc": "2.0", "id": id, "result": {
-            "protocolVersion": MCP_PROTOCOL_VERSION,
-            "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
-            "serverInfo": {"name": "issue-tracker", "version": "0.1.0"}
-        }}),
-        "notifications/initialized" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
-        "tools/list" => {
-            json!({"jsonrpc": "2.0", "id": id, "result": {"tools": mcp_tools(state, ctx).await}})
-        }
-        "resources/list" => {
-            json!({"jsonrpc": "2.0", "id": id, "result": {"resources": mcp_resources(ctx)}})
-        }
-        "prompts/list" => {
-            json!({"jsonrpc": "2.0", "id": id, "result": {"prompts": mcp_prompts()}})
-        }
-        "prompts/get" => match mcp_prompt_get(params) {
-            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-            Err(err) => mcp_error(id, -32602, err),
-        },
-        "tools/call" => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let arguments = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            let mut call_ctx = ctx.clone();
-            call_ctx.request_id = new_id();
-            match mcp_tool_call(state, &call_ctx, name, arguments).await {
-                Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-                Err(err) => {
-                    let code = if err.to_string().starts_with("unknown tool:") {
-                        -32601
-                    } else {
-                        -32000
-                    };
-                    mcp_error(id, code, err)
-                }
-            }
-        }
-        "resources/read" => {
-            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-            match mcp_resource_read(state, ctx, uri).await {
-                Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-                Err(err) => mcp_error(id, -32000, err),
-            }
-        }
-        _ => mcp_error(id, -32601, anyhow!("unknown method: {method}")),
+    async fn auth_context(
+        &self,
+        context: &RequestContext<RoleServer>,
+    ) -> std::result::Result<AuthContext, McpError> {
+        let parts = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .ok_or_else(|| {
+                McpError::invalid_request(
+                    "missing HTTP request context",
+                    Some(json!({"code": "request_context"})),
+                )
+            })?;
+        require_auth_any(&self.state, &parts.headers)
+            .await
+            .map_err(tracker_error_to_mcp)
     }
 }
 
-fn mcp_error(id: Value, code: i64, err: anyhow::Error) -> Value {
-    let internal_message = err.to_string();
-    let (message, error_code) =
-        if let Some(required) = internal_message.strip_prefix("__forbidden__:") {
-            (
-                "forbidden",
-                json!({"code": "forbidden", "required": required}),
-            )
-        } else if let Some((entity, key)) = internal_message.split_once(" not found: ") {
-            (
-                "not found",
-                json!({"code": "not_found", "entity": entity, "key": key}),
-            )
-        } else if internal_message.starts_with("unknown method:")
-            || internal_message.starts_with("unknown tool:")
-        {
-            ("not found", json!({"code": "not_found"}))
-        } else if code == -32602 {
-            ("invalid request", json!({"code": "validation"}))
-        } else {
-            tracing::warn!(error = %internal_message, "MCP request failed");
-            ("request failed", json!({"code": "validation"}))
-        };
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message, "data": error_code}})
+pub(crate) fn mcp_service(
+    state: Arc<AppState>,
+) -> StreamableHttpService<IssueTrackerMcp, LocalSessionManager> {
+    StreamableHttpService::new(
+        move || Ok(IssueTrackerMcp::new(state.clone())),
+        Default::default(),
+        StreamableHttpServerConfig::default()
+            .with_stateful_mode(false)
+            .with_json_response(true)
+            .with_sse_keep_alive(None)
+            .with_allowed_origins(["http://localhost", "http://127.0.0.1", "http://[::1]"]),
+    )
+}
+
+impl ServerHandler for IssueTrackerMcp {
+    fn get_info(&self) -> ServerInfo {
+        ServerInfo::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_prompts()
+                .build(),
+        )
+        .with_server_info(rmcp::model::Implementation::new(
+            "issue-tracker",
+            env!("CARGO_PKG_VERSION"),
+        ))
+        .with_instructions("Issue tracker tools for searching, reading, and updating local issues.")
+    }
+
+    async fn initialize(
+        &self,
+        request: rmcp::model::InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<rmcp::model::InitializeResult, McpError> {
+        let _ctx = self.auth_context(&context).await?;
+        if context.peer.peer_info().is_none() {
+            context.peer.set_peer_info(request);
+        }
+        Ok(self.get_info())
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListToolsResult, McpError> {
+        let ctx = self.auth_context(&context).await?;
+        Ok(ListToolsResult::with_all_items(
+            mcp_tools(&self.state, &ctx).await,
+        ))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<CallToolResult, McpError> {
+        let mut ctx = self.auth_context(&context).await?;
+        ctx.request_id = new_id();
+        let args = Value::Object(request.arguments.unwrap_or_default());
+        mcp_tool_call(&self.state, &ctx, request.name.as_ref(), args)
+            .await
+            .map_err(anyhow_to_mcp_error)
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListResourcesResult, McpError> {
+        let ctx = self.auth_context(&context).await?;
+        Ok(ListResourcesResult::with_all_items(mcp_resources(&ctx)))
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListResourceTemplatesResult, McpError> {
+        let ctx = self.auth_context(&context).await?;
+        Ok(ListResourceTemplatesResult::with_all_items(
+            mcp_resource_templates(&ctx),
+        ))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ReadResourceResult, McpError> {
+        let ctx = self.auth_context(&context).await?;
+        mcp_resource_read(&self.state, &ctx, &request.uri)
+            .await
+            .map_err(anyhow_to_mcp_error)
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListPromptsResult, McpError> {
+        let _ctx = self.auth_context(&context).await?;
+        Ok(ListPromptsResult::with_all_items(mcp_prompts()))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<GetPromptResult, McpError> {
+        let _ctx = self.auth_context(&context).await?;
+        let arguments = Value::Object(request.arguments.unwrap_or_default());
+        let text = mcp_prompt_text(&request.name, arguments).map_err(anyhow_to_mcp_error)?;
+        Ok(GetPromptResult::new(vec![PromptMessage::new_text(
+            PromptMessageRole::User,
+            text,
+        )]))
+    }
+}
+
+fn tracker_error_to_mcp(err: IssueTrackerError) -> McpError {
+    match err {
+        IssueTrackerError::Unauthorized => McpError::new(
+            ErrorCode::INVALID_REQUEST,
+            "unauthorized",
+            Some(json!({"code": "unauthorized"})),
+        ),
+        IssueTrackerError::Forbidden { required } => McpError::new(
+            ErrorCode::INTERNAL_ERROR,
+            "forbidden",
+            Some(json!({"code": "forbidden", "required": required})),
+        ),
+        IssueTrackerError::ActorInactive { handle, status } => McpError::new(
+            ErrorCode::INTERNAL_ERROR,
+            "forbidden",
+            Some(json!({
+                "code": "forbidden",
+                "required": "active actor",
+                "reason": "actor_inactive",
+                "actor": {
+                    "handle": handle,
+                    "status": status
+                }
+            })),
+        ),
+        IssueTrackerError::NotFound { entity, key } => McpError::new(
+            ErrorCode::RESOURCE_NOT_FOUND,
+            "not found",
+            Some(json!({"code": "not_found", "entity": entity, "key": key})),
+        ),
+        IssueTrackerError::Validation { field, message } => McpError::invalid_params(
+            "invalid request",
+            Some(json!({"code": "validation", "field": field, "message": message})),
+        ),
+        other => McpError::internal_error(
+            "request failed",
+            Some(json!({"code": "validation", "message": other.to_string()})),
+        ),
+    }
+}
+
+fn anyhow_to_mcp_error(err: anyhow::Error) -> McpError {
+    if let Some(err) = err.downcast_ref::<IssueTrackerError>() {
+        return tracker_error_to_mcp(err.clone());
+    }
+    let message = err.to_string();
+    if let Some(required) = message.strip_prefix("__forbidden__:") {
+        return McpError::new(
+            ErrorCode::INTERNAL_ERROR,
+            "forbidden",
+            Some(json!({"code": "forbidden", "required": required})),
+        );
+    }
+    if let Some((entity, key)) = message.split_once(" not found: ") {
+        return McpError::new(
+            ErrorCode::RESOURCE_NOT_FOUND,
+            "not found",
+            Some(json!({"code": "not_found", "entity": entity, "key": key})),
+        );
+    }
+    if message.starts_with("unknown tool:") {
+        return McpError::new(
+            ErrorCode::METHOD_NOT_FOUND,
+            "not found",
+            Some(json!({"code": "not_found"})),
+        );
+    }
+    McpError::invalid_params(
+        "invalid request",
+        Some(json!({"code": "validation", "message": message})),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -151,19 +300,60 @@ fn mcp_tool_specs() -> Vec<McpToolSpec> {
     ]
 }
 
-async fn mcp_tools(state: &AppState, ctx: &AuthContext) -> Value {
-    let mut tools = Vec::new();
+async fn mcp_tools(state: &AppState, ctx: &AuthContext) -> Vec<Tool> {
+    let mut tools = vec![mcp_me_tool()];
     for spec in mcp_tool_specs() {
         if mcp_action_allowed(state, ctx, spec.action).await {
-            tools.push(json!({
-                "name": spec.name,
-                "description": spec.description,
-                "inputSchema": (spec.schema)(),
-                "annotations": {"requiredScope": spec.scope}
-            }));
+            tools.push(mcp_tool(spec));
         }
     }
-    Value::Array(tools)
+    tools
+}
+
+fn mcp_me_tool() -> Tool {
+    let mut meta = Meta::new();
+    meta.0.insert(
+        "requiredScope".to_string(),
+        Value::String("authenticated".to_string()),
+    );
+    Tool::new(
+        "actor.me",
+        "Get current authenticated actor and token",
+        schema_object(mcp_schema_empty()),
+    )
+    .with_annotations(
+        ToolAnnotations::new()
+            .read_only(true)
+            .destructive(false)
+            .open_world(false),
+    )
+    .with_meta(meta)
+}
+
+fn mcp_tool(spec: McpToolSpec) -> Tool {
+    let mut meta = Meta::new();
+    meta.0.insert(
+        "requiredScope".to_string(),
+        Value::String(spec.scope.to_string()),
+    );
+    Tool::new(spec.name, spec.description, schema_object((spec.schema)()))
+        .with_annotations(tool_annotations(spec.action))
+        .with_meta(meta)
+}
+
+fn tool_annotations(action: Action) -> ToolAnnotations {
+    let read_only = matches!(action, Action::IssueRead);
+    ToolAnnotations::new()
+        .read_only(read_only)
+        .destructive(!read_only)
+        .open_world(false)
+}
+
+fn schema_object(schema: Value) -> Map<String, Value> {
+    match schema {
+        Value::Object(obj) => obj,
+        _ => Map::new(),
+    }
 }
 
 async fn mcp_action_allowed(state: &AppState, ctx: &AuthContext, action: Action) -> bool {
@@ -215,46 +405,93 @@ async fn mcp_action_allowed(state: &AppState, ctx: &AuthContext, action: Action)
     false
 }
 
-fn mcp_resources(ctx: &AuthContext) -> Value {
-    let mut resources = Vec::new();
+fn mcp_resources(ctx: &AuthContext) -> Vec<Resource> {
+    let mut resources = vec![mcp_resource("issue-tracker://me", "current identity")];
     if ensure_scope(ctx, "project:read").is_ok() {
-        resources.push(json!({"uri": "issue-tracker://workspace", "name": "workspace", "mimeType": "application/json"}));
-        resources.push(json!({"uri": "issue-tracker://project/{key}", "name": "project", "mimeType": "application/json"}));
+        resources.push(mcp_resource("issue-tracker://workspace", "workspace"));
     }
     if ensure_scope(ctx, "issue:read").is_ok() {
-        resources.push(json!({"uri": "issue-tracker://query/issues", "name": "issues query", "mimeType": "application/json"}));
-        resources.push(json!({"uri": "issue-tracker://issue/{key}", "name": "issue", "mimeType": "application/json"}));
-        resources.push(json!({"uri": "issue-tracker://issue/{key}/comments", "name": "issue comments", "mimeType": "application/json"}));
-    }
-    if ensure_scope(ctx, "event:read").is_ok() {
-        resources.push(json!({"uri": "issue-tracker://issue/{key}/events", "name": "issue events", "mimeType": "application/json"}));
-    }
-    if ensure_scope(ctx, "actor:read").is_ok() {
-        resources.push(json!({"uri": "issue-tracker://actor/{handle}", "name": "actor", "mimeType": "application/json"}));
+        resources.push(mcp_resource("issue-tracker://query/issues", "issues query"));
     }
     if ensure_scope(ctx, "config:read").is_ok() {
-        resources.push(json!({"uri": "issue-tracker://config", "name": "config", "mimeType": "application/json"}));
+        resources.push(mcp_resource("issue-tracker://config", "config"));
     }
-    Value::Array(resources)
+    resources
 }
 
-fn mcp_prompts() -> Value {
-    json!([
-        {"name": "triage_issue", "arguments": [{"name": "issue_key", "required": true}]},
-        {"name": "summarize_project", "arguments": [{"name": "project", "required": true}, {"name": "status", "required": false}]},
-        {"name": "write_status_update", "arguments": [{"name": "project", "required": true}, {"name": "from", "required": false}, {"name": "to", "required": false}]}
-    ])
+fn mcp_resource_templates(ctx: &AuthContext) -> Vec<ResourceTemplate> {
+    let mut templates = Vec::new();
+    if ensure_scope(ctx, "project:read").is_ok() {
+        templates.push(mcp_resource_template(
+            "issue-tracker://project/{key}",
+            "project",
+        ));
+    }
+    if ensure_scope(ctx, "issue:read").is_ok() {
+        templates.push(mcp_resource_template(
+            "issue-tracker://issue/{key}",
+            "issue",
+        ));
+        templates.push(mcp_resource_template(
+            "issue-tracker://issue/{key}/comments",
+            "issue comments",
+        ));
+    }
+    if ensure_scope(ctx, "event:read").is_ok() {
+        templates.push(mcp_resource_template(
+            "issue-tracker://issue/{key}/events",
+            "issue events",
+        ));
+    }
+    if ensure_scope(ctx, "actor:read").is_ok() {
+        templates.push(mcp_resource_template(
+            "issue-tracker://actor/{handle}",
+            "actor",
+        ));
+    }
+    templates
 }
 
-fn mcp_prompt_get(params: Value) -> Result<Value> {
-    let name = params
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("prompt name is required"))?;
-    let arguments = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+fn mcp_resource(uri: &str, name: &str) -> Resource {
+    RawResource::new(uri, name)
+        .with_mime_type("application/json")
+        .no_annotation()
+}
+
+fn mcp_resource_template(uri_template: &str, name: &str) -> ResourceTemplate {
+    RawResourceTemplate::new(uri_template, name)
+        .with_mime_type("application/json")
+        .no_annotation()
+}
+
+fn mcp_prompts() -> Vec<Prompt> {
+    vec![
+        Prompt::new(
+            "triage_issue",
+            Some("Review and triage an issue"),
+            Some(vec![PromptArgument::new("issue_key").with_required(true)]),
+        ),
+        Prompt::new(
+            "summarize_project",
+            Some("Summarize project issues"),
+            Some(vec![
+                PromptArgument::new("project").with_required(true),
+                PromptArgument::new("status").with_required(false),
+            ]),
+        ),
+        Prompt::new(
+            "write_status_update",
+            Some("Write a project status update"),
+            Some(vec![
+                PromptArgument::new("project").with_required(true),
+                PromptArgument::new("from").with_required(false),
+                PromptArgument::new("to").with_required(false),
+            ]),
+        ),
+    ]
+}
+
+fn mcp_prompt_text(name: &str, arguments: Value) -> Result<String> {
     let text = match name {
         "triage_issue" => {
             let issue_key = arguments
@@ -284,13 +521,15 @@ fn mcp_prompt_get(params: Value) -> Result<Value> {
         }
         _ => return Err(anyhow!("unknown prompt: {name}")),
     };
-    Ok(json!({
-        "description": name,
-        "messages": [{
-            "role": "user",
-            "content": {"type": "text", "text": text}
-        }]
-    }))
+    Ok(text)
+}
+
+fn mcp_schema_empty() -> Value {
+    json!({
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+    })
 }
 
 fn mcp_schema_issue_search() -> Value {
@@ -438,8 +677,9 @@ async fn mcp_tool_call(
     ctx: &AuthContext,
     name: &str,
     args: Value,
-) -> Result<Value> {
+) -> Result<CallToolResult> {
     match name {
+        "actor.me" => Ok(mcp_tool_result(&current_identity_view(state, ctx).await?)?),
         "issue.search" => {
             ensure_scope(ctx, "issue:read").map_err(anyhow_from_tracker)?;
             let query = ListQuery {
@@ -489,7 +729,7 @@ async fn mcp_tool_call(
                 .unwrap_or(false)
             {
                 ensure_scope(ctx, "event:read").map_err(anyhow_from_tracker)?;
-                let issue = issue_lookup(&state.pool, key).await?;
+                let issue = issue_lookup(&state.pool, &ctx.workspace_id, key).await?;
                 authorize(
                     &state.pool,
                     ctx,
@@ -588,41 +828,49 @@ fn strings_from_array(value: Option<&Value>) -> Result<Vec<String>> {
         .collect()
 }
 
-fn mcp_tool_result<T: Serialize>(value: &T) -> Result<Value> {
+fn mcp_tool_result<T: Serialize>(value: &T) -> Result<CallToolResult> {
     let structured = serde_json::to_value(value)?;
-    Ok(json!({
-        "content": [{"type": "text", "text": serde_json::to_string(&structured)?}],
-        "structuredContent": structured
-    }))
+    Ok(CallToolResult::structured(structured))
 }
 
-async fn mcp_resource_read(state: &AppState, ctx: &AuthContext, uri: &str) -> Result<Value> {
+async fn mcp_resource_read(
+    state: &AppState,
+    ctx: &AuthContext,
+    uri: &str,
+) -> Result<ReadResourceResult> {
+    if uri == "issue-tracker://me" {
+        return Ok(resource_result(
+            uri,
+            serde_json::to_string(&current_identity_view(state, ctx).await?)?,
+        ));
+    }
     if uri == "issue-tracker://workspace" {
         ensure_scope(ctx, "project:read").map_err(anyhow_from_tracker)?;
-        let row = sqlx::query("SELECT name FROM workspaces LIMIT 1")
+        let row = sqlx::query("SELECT name FROM workspaces WHERE workspace_id = ?1")
+            .bind(&ctx.workspace_id)
             .fetch_one(&state.pool)
             .await?;
-        return Ok(
-            json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&json!({"name": row.try_get::<String, _>("name")?}))?}]}),
-        );
+        return Ok(resource_result(
+            uri,
+            serde_json::to_string(&json!({"name": row.try_get::<String, _>("name")?}))?,
+        ));
     }
     if uri == "issue-tracker://config" {
         ensure_scope(ctx, "config:read").map_err(anyhow_from_tracker)?;
-        return Ok(
-            json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&*state.config)?}]}),
-        );
+        return Ok(resource_result(uri, serde_json::to_string(&*state.config)?));
     }
     if let Some(key) = uri.strip_prefix("issue-tracker://issue/") {
         ensure_scope(ctx, "issue:read").map_err(anyhow_from_tracker)?;
         if let Some(key) = key.strip_suffix("/comments") {
             let query = ListQuery::default_for_resource();
-            return Ok(
-                json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&list_comments(state, ctx, key, &query).await?)?}]}),
-            );
+            return Ok(resource_result(
+                uri,
+                serde_json::to_string(&list_comments(state, ctx, key, &query).await?)?,
+            ));
         }
         if let Some(key) = key.strip_suffix("/events") {
             ensure_scope(ctx, "event:read").map_err(anyhow_from_tracker)?;
-            let issue = issue_lookup(&state.pool, key).await?;
+            let issue = issue_lookup(&state.pool, &ctx.workspace_id, key).await?;
             ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
             authorize(
                 &state.pool,
@@ -634,33 +882,49 @@ async fn mcp_resource_read(state: &AppState, ctx: &AuthContext, uri: &str) -> Re
             .await
             .map_err(anyhow_from_tracker)?;
             let query = ListQuery::default_for_resource();
-            return Ok(
-                json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&list_events(&state.pool, ctx, Some(&issue.issue_id), &query).await?)?}]}),
-            );
+            return Ok(resource_result(
+                uri,
+                serde_json::to_string(
+                    &list_events(&state.pool, ctx, Some(&issue.issue_id), &query).await?,
+                )?,
+            ));
         }
         let key = key.split('/').next().unwrap_or(key);
-        return Ok(
-            json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&get_issue_view(&state.pool, key, ctx).await?)?}]}),
-        );
+        return Ok(resource_result(
+            uri,
+            serde_json::to_string(&get_issue_view(&state.pool, key, ctx).await?)?,
+        ));
     }
     if let Some(key) = uri.strip_prefix("issue-tracker://project/") {
         ensure_scope(ctx, "project:read").map_err(anyhow_from_tracker)?;
         ensure_project_allowed(ctx, key).map_err(anyhow_from_tracker)?;
-        return Ok(
-            json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&get_project_view(&state.pool, key).await?)?}]}),
-        );
+        return Ok(resource_result(
+            uri,
+            serde_json::to_string(&get_project_view(&state.pool, &ctx.workspace_id, key).await?)?,
+        ));
     }
     if let Some(handle) = uri.strip_prefix("issue-tracker://actor/") {
         ensure_scope(ctx, "actor:read").map_err(anyhow_from_tracker)?;
-        return Ok(
-            json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&get_actor_view(&state.pool, handle).await?)?}]}),
-        );
+        return Ok(resource_result(
+            uri,
+            serde_json::to_string(&get_actor_view(&state.pool, handle).await?)?,
+        ));
     }
     if uri.starts_with("issue-tracker://query/issues") {
         let query = mcp_issue_query_from_uri(uri)?;
-        return Ok(
-            json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": serde_json::to_string(&list_issues(state, ctx, &query).await?)?}]}),
-        );
+        return Ok(resource_result(
+            uri,
+            serde_json::to_string(&list_issues(state, ctx, &query).await?)?,
+        ));
     }
-    Ok(json!({"contents": []}))
+    Ok(ReadResourceResult::new(Vec::new()))
+}
+
+fn resource_result(uri: &str, text: String) -> ReadResourceResult {
+    ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+        uri: uri.to_string(),
+        mime_type: Some("application/json".to_string()),
+        text,
+        meta: None,
+    }])
 }

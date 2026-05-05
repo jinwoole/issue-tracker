@@ -27,7 +27,7 @@ use std::sync::Arc;
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 use tokio::net::TcpListener;
-use tracing::{error, info};
+use tracing::info;
 use tracing_subscriber::EnvFilter;
 use ulid::Ulid;
 use url::form_urlencoded;
@@ -53,7 +53,7 @@ type HmacSha256 = Hmac<Sha256>;
     about = "A tiny issue engine for agents, automation, and humans."
 )]
 struct Cli {
-    #[arg(long, global = true, env = "ISSUE_TRACKER_WORKSPACE")]
+    #[arg(long, env = "ISSUE_TRACKER_WORKSPACE")]
     workspace: Option<PathBuf>,
     #[arg(long, global = true, env = "ISSUE_TRACKER_DATABASE_URL")]
     db: Option<PathBuf>,
@@ -69,6 +69,14 @@ struct Cli {
 enum Command {
     Init(InitArgs),
     Serve(ServeArgs),
+    Workspace {
+        #[command(subcommand)]
+        command: WorkspaceCommand,
+    },
+    User {
+        #[command(subcommand)]
+        command: UserCommand,
+    },
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
@@ -139,6 +147,10 @@ struct ActorCreateArgs {
     handle: String,
     #[arg(long = "name")]
     display_name: String,
+    #[arg(long)]
+    user: Option<String>,
+    #[arg(long = "workspace")]
+    target_workspace: Option<String>,
 }
 
 #[derive(Args, Deserialize)]
@@ -149,6 +161,52 @@ struct ActorRoleArgs {
     role: String,
     #[arg(long)]
     project: Option<String>,
+    #[arg(long = "workspace")]
+    target_workspace: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum WorkspaceCommand {
+    Create(WorkspaceCreateArgs),
+    List,
+    Show { workspace: String },
+}
+
+#[derive(Args, Deserialize)]
+struct WorkspaceCreateArgs {
+    #[arg(long)]
+    name: String,
+    #[arg(long, default_value = "CORE")]
+    project: String,
+}
+
+#[derive(Subcommand)]
+enum UserCommand {
+    Create(UserCreateArgs),
+    List {
+        #[arg(long = "workspace")]
+        target_workspace: Option<String>,
+    },
+    Show {
+        handle: String,
+        #[arg(long = "workspace")]
+        target_workspace: Option<String>,
+    },
+    Disable {
+        handle: String,
+        #[arg(long = "workspace")]
+        target_workspace: Option<String>,
+    },
+}
+
+#[derive(Args, Deserialize)]
+struct UserCreateArgs {
+    #[arg(long)]
+    handle: String,
+    #[arg(long = "name")]
+    display_name: String,
+    #[arg(long = "workspace")]
+    target_workspace: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -170,6 +228,8 @@ struct TokenCreateArgs {
     projects: Vec<String>,
     #[arg(long)]
     expires_in: Option<String>,
+    #[arg(long = "workspace")]
+    target_workspace: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -306,10 +366,53 @@ struct AuthContext {
     actor_id: String,
     actor_handle: String,
     actor_kind: ActorKind,
-    identity_id: Option<String>,
+    workspace_id: String,
+    workspace_name: String,
+    token_id: Option<String>,
     scopes: HashSet<String>,
     project_allowlist: HashSet<String>,
     external: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct CurrentIdentityView {
+    actor: CurrentActorView,
+    token: CurrentTokenView,
+    workspace: CurrentWorkspaceView,
+}
+
+#[derive(Debug, Serialize)]
+struct CurrentActorView {
+    id: String,
+    handle: String,
+    display_name: String,
+    kind: String,
+    status: String,
+}
+
+#[derive(Debug, Serialize)]
+struct CurrentTokenView {
+    id: String,
+    name: String,
+    scopes: Vec<String>,
+    project_allowlist: Vec<String>,
+    expires_at: Option<String>,
+    revoked_at: Option<String>,
+    last_used_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CurrentWorkspaceView {
+    id: String,
+    name: String,
+    default_project: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct WorkspaceView {
+    id: String,
+    name: String,
+    default_project: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -370,6 +473,7 @@ struct ActorView {
     kind: String,
     handle: String,
     display_name: String,
+    user: Option<UserLite>,
     status: String,
     created_at: String,
     updated_at: String,
@@ -402,6 +506,23 @@ struct ActorLite {
     display_name: String,
 }
 
+#[derive(Debug, Serialize, Clone)]
+struct UserLite {
+    handle: String,
+    display_name: String,
+}
+
+#[derive(Debug, Serialize)]
+struct UserView {
+    id: String,
+    handle: String,
+    display_name: String,
+    status: String,
+    created_at: String,
+    updated_at: String,
+    metadata: Value,
+}
+
 #[derive(Debug, Serialize)]
 struct IssueView {
     id: String,
@@ -413,7 +534,7 @@ struct IssueView {
     status: String,
     priority: Option<String>,
     labels: Vec<String>,
-    assignee: Option<ActorLite>,
+    assignee: Option<UserLite>,
     reporter: Option<ActorLite>,
     external: Value,
     metadata: Value,
@@ -619,7 +740,7 @@ struct UpdateProjectInput {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 enum IssueTrackerError {
     #[error("{entity} not found: {key}")]
     NotFound { entity: String, key: String },
@@ -627,6 +748,8 @@ enum IssueTrackerError {
     Unauthorized,
     #[error("missing required scope: {required}")]
     Forbidden { required: String },
+    #[error("missing required scope: active actor")]
+    ActorInactive { handle: String, status: String },
     #[error("{field}: {message}")]
     Validation { field: String, message: String },
     #[error("{message}")]
@@ -643,20 +766,46 @@ enum IssueTrackerError {
 
 impl IntoResponse for IssueTrackerError {
     fn into_response(self) -> Response {
-        let (status, code) = match self {
-            IssueTrackerError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
-            IssueTrackerError::Forbidden { .. } => (StatusCode::FORBIDDEN, "forbidden"),
-            IssueTrackerError::NotFound { .. } => (StatusCode::NOT_FOUND, "not_found"),
-            IssueTrackerError::Validation { .. } => {
-                (StatusCode::UNPROCESSABLE_ENTITY, "validation")
+        let (status, code, details) = match &self {
+            IssueTrackerError::Unauthorized => {
+                (StatusCode::UNAUTHORIZED, "unauthorized", json!({}))
             }
-            IssueTrackerError::Conflict { .. } => (StatusCode::CONFLICT, "conflict"),
-            IssueTrackerError::Config { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "config"),
-            IssueTrackerError::Import { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "import"),
+            IssueTrackerError::Forbidden { required } => (
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                json!({"required": required}),
+            ),
+            IssueTrackerError::ActorInactive { handle, status } => (
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                json!({
+                    "reason": "actor_inactive",
+                    "required": "active actor",
+                    "actor": {
+                        "handle": handle,
+                        "status": status
+                    }
+                }),
+            ),
+            IssueTrackerError::NotFound { .. } => (StatusCode::NOT_FOUND, "not_found", json!({})),
+            IssueTrackerError::Validation { field, message } => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation",
+                json!({"field": field, "message": message}),
+            ),
+            IssueTrackerError::Conflict { .. } => (StatusCode::CONFLICT, "conflict", json!({})),
+            IssueTrackerError::Config { .. } => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "config", json!({}))
+            }
+            IssueTrackerError::Import { .. } => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "import", json!({}))
+            }
             IssueTrackerError::ExternalRef { .. } => {
-                (StatusCode::UNPROCESSABLE_ENTITY, "external_ref")
+                (StatusCode::UNPROCESSABLE_ENTITY, "external_ref", json!({}))
             }
-            IssueTrackerError::Storage { .. } => (StatusCode::INTERNAL_SERVER_ERROR, "storage"),
+            IssueTrackerError::Storage { .. } => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "storage", json!({}))
+            }
         };
         let message = self.to_string();
         (
@@ -665,7 +814,7 @@ impl IntoResponse for IssueTrackerError {
                 "error": {
                     "code": code,
                     "message": message,
-                    "details": {}
+                    "details": details
                 }
             })),
         )
@@ -727,6 +876,68 @@ pub async fn run() -> Result<()> {
             let state = load_state(&cli).await?;
             serve_http(state, args.addr).await?;
         }
+        Command::Workspace { command } => {
+            let state = load_state(&cli).await?;
+            match command {
+                WorkspaceCommand::Create(args) => {
+                    let workspace = create_workspace(&state, args, None).await?;
+                    print_output(cli.json, &workspace)?;
+                }
+                WorkspaceCommand::List => {
+                    let workspaces = list_workspaces(&state.pool).await?;
+                    print_output(
+                        cli.json,
+                        &Page {
+                            items: workspaces,
+                            next_cursor: None,
+                        },
+                    )?;
+                }
+                WorkspaceCommand::Show { workspace } => {
+                    let workspace = get_workspace_view(&state.pool, workspace).await?;
+                    print_output(cli.json, &workspace)?;
+                }
+            }
+        }
+        Command::User { command } => {
+            let state = load_state(&cli).await?;
+            match command {
+                UserCommand::Create(args) => {
+                    let user = create_user(&state, args, None).await?;
+                    print_output(cli.json, &user)?;
+                }
+                UserCommand::List { target_workspace } => {
+                    let workspace_id =
+                        resolve_workspace_arg(&state.pool, target_workspace.as_deref()).await?;
+                    let users = list_users(&state.pool, &workspace_id).await?;
+                    print_output(
+                        cli.json,
+                        &Page {
+                            items: users,
+                            next_cursor: None,
+                        },
+                    )?;
+                }
+                UserCommand::Show {
+                    handle,
+                    target_workspace,
+                } => {
+                    let workspace_id =
+                        resolve_workspace_arg(&state.pool, target_workspace.as_deref()).await?;
+                    let user = get_user_view(&state.pool, &workspace_id, handle).await?;
+                    print_output(cli.json, &user)?;
+                }
+                UserCommand::Disable {
+                    handle,
+                    target_workspace,
+                } => {
+                    let workspace_id =
+                        resolve_workspace_arg(&state.pool, target_workspace.as_deref()).await?;
+                    let user = disable_user(&state, &workspace_id, handle, None).await?;
+                    print_output(cli.json, &user)?;
+                }
+            }
+        }
         Command::Config { command } => {
             let paths = workspace_paths(&cli, false)?;
             match command {
@@ -762,7 +973,8 @@ pub async fn run() -> Result<()> {
                     print_output(cli.json, &actor)?;
                 }
                 ActorCommand::List => {
-                    let actors = list_actors(&state).await?;
+                    let workspace_id = get_workspace_id(&state.pool).await?;
+                    let actors = list_actors(&state, &workspace_id).await?;
                     print_output(
                         cli.json,
                         &Page {
@@ -1002,7 +1214,7 @@ async fn init_workspace(paths: &WorkspacePaths, args: &InitArgs) -> Result<Value
         .execute(&pool)
         .await?;
 
-    sqlx::query("INSERT OR IGNORE INTO actors (actor_id, workspace_id, kind, handle, display_name, status, created_at, updated_at, metadata_json) VALUES (?1, ?2, 'system', 'system', 'System', 'active', ?3, ?3, '{}')")
+    sqlx::query("INSERT OR IGNORE INTO actors (actor_id, workspace_id, user_id, kind, handle, display_name, status, created_at, updated_at, metadata_json) VALUES (?1, ?2, NULL, 'system', 'system', 'System', 'active', ?3, ?3, '{}')")
         .bind(&system_actor_id)
         .bind(&workspace_id)
         .bind(&now)
@@ -1010,7 +1222,14 @@ async fn init_workspace(paths: &WorkspacePaths, args: &InitArgs) -> Result<Value
         .await?;
     let system_actor_id = get_actor_id(&pool, "system").await?;
 
-    sqlx::query("INSERT OR IGNORE INTO actors (actor_id, workspace_id, kind, handle, display_name, status, created_at, updated_at, metadata_json) VALUES (?1, ?2, 'human', ?3, ?3, 'active', ?4, ?4, '{}')")
+    sqlx::query("INSERT OR IGNORE INTO users (user_id, workspace_id, handle, display_name, status, created_at, updated_at, metadata_json) VALUES (?1, ?2, ?3, ?3, 'active', ?4, ?4, '{}')")
+        .bind(&local_actor_id)
+        .bind(&workspace_id)
+        .bind(&local_handle)
+        .bind(&now)
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT OR IGNORE INTO actors (actor_id, workspace_id, user_id, kind, handle, display_name, status, created_at, updated_at, metadata_json) VALUES (?1, ?2, ?1, 'human', ?3, ?3, 'active', ?4, ?4, '{}')")
         .bind(&local_actor_id)
         .bind(&workspace_id)
         .bind(&local_handle)
@@ -1078,6 +1297,103 @@ async fn init_workspace(paths: &WorkspacePaths, args: &InitArgs) -> Result<Value
         "default_project": {"id": project_id, "key": args.project},
         "path": paths.root,
     }))
+}
+
+async fn create_workspace(
+    state: &AppState,
+    args: &WorkspaceCreateArgs,
+    creator: Option<&AuthContext>,
+) -> Result<WorkspaceView> {
+    validate_project_key(&args.project)?;
+    let cfg = state.config.as_ref();
+    let workspace_id = new_id();
+    let project_id = new_id();
+    let system_actor_id = new_id();
+    let now = now()?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO workspaces (workspace_id, name, default_project_id, created_at, updated_at, metadata_json) VALUES (?1, ?2, ?3, ?4, ?4, '{}')",
+    )
+    .bind(&workspace_id)
+    .bind(&args.name)
+    .bind(&project_id)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO projects (project_id, workspace_id, key, name, status, next_issue_number, created_at, updated_at, metadata_json) VALUES (?1, ?2, ?3, ?4, 'active', 1, ?5, ?5, '{}')")
+        .bind(&project_id)
+        .bind(&workspace_id)
+        .bind(&args.project)
+        .bind(cfg.projects.get(&args.project).map(|p| p.name.as_str()).unwrap_or(&args.project))
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO actors (actor_id, workspace_id, user_id, kind, handle, display_name, status, created_at, updated_at, metadata_json) VALUES (?1, ?2, NULL, 'system', 'system', 'System', 'active', ?3, ?3, '{}')")
+        .bind(&system_actor_id)
+        .bind(&workspace_id)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO memberships (membership_id, actor_id, workspace_id, project_id, role, created_at, created_by_actor_id, metadata_json) VALUES (?1, ?2, ?3, NULL, 'owner', ?4, ?2, '{}')")
+        .bind(new_id())
+        .bind(&system_actor_id)
+        .bind(&workspace_id)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    if let Some(creator) = creator {
+        sqlx::query("INSERT OR IGNORE INTO memberships (membership_id, actor_id, workspace_id, project_id, role, created_at, created_by_actor_id, metadata_json) VALUES (?1, ?2, ?3, NULL, 'owner', ?4, ?2, '{}')")
+            .bind(new_id())
+            .bind(&creator.actor_id)
+            .bind(&workspace_id)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+    }
+    record_event_tx(
+        &mut tx,
+        &workspace_id,
+        Some(&project_id),
+        "project",
+        &project_id,
+        None,
+        &system_actor_id,
+        "project.created",
+        json!({"key": args.project, "name": args.name}),
+        None,
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    get_workspace_view(&state.pool, &args.name).await
+}
+
+async fn list_workspaces(pool: &SqlitePool) -> Result<Vec<WorkspaceView>> {
+    let rows = sqlx::query(
+        "SELECT w.workspace_id, w.name, p.key default_project FROM workspaces w LEFT JOIN projects p ON p.project_id = w.default_project_id ORDER BY w.name ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter().map(workspace_from_row).collect()
+}
+
+async fn get_workspace_view(pool: &SqlitePool, workspace: &str) -> Result<WorkspaceView> {
+    let row = sqlx::query(
+        "SELECT w.workspace_id, w.name, p.key default_project FROM workspaces w LEFT JOIN projects p ON p.project_id = w.default_project_id WHERE w.workspace_id = ?1 OR w.name = ?1 LIMIT 1",
+    )
+    .bind(workspace)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| anyhow!("workspace not found: {workspace}"))?;
+    workspace_from_row(row)
+}
+
+fn workspace_from_row(row: SqliteRow) -> Result<WorkspaceView> {
+    Ok(WorkspaceView {
+        id: row.try_get("workspace_id")?,
+        name: row.try_get("name")?,
+        default_project: row.try_get("default_project")?,
+    })
 }
 
 fn default_config(args: &InitArgs) -> Result<String> {
@@ -1211,7 +1527,7 @@ async fn apply_config(state: &AppState, cfg: &ConfigFile, dry_run: bool) -> Resu
         return Ok(json!({"valid": true, "dry_run": true, "plan": plan, "applied": false}));
     }
     let workspace_id = get_workspace_id(&state.pool).await?;
-    let actor_id = get_actor_id(&state.pool, "system").await?;
+    let actor_id = get_actor_id_in_workspace(&state.pool, &workspace_id, "system").await?;
     let content = toml::to_string_pretty(cfg)?;
     let mut tx = state.pool.begin().await?;
     sync_config_catalog_tx(&mut tx, &workspace_id, cfg).await?;
@@ -1288,6 +1604,125 @@ async fn sync_config_catalog_tx(
     Ok(())
 }
 
+async fn create_user(
+    state: &AppState,
+    args: &UserCreateArgs,
+    ctx: Option<&AuthContext>,
+) -> Result<UserView> {
+    if let Some(ctx) = ctx {
+        authorize(&state.pool, ctx, Action::ActorManage, None, None)
+            .await
+            .map_err(anyhow_from_tracker)?;
+    }
+    validate_actor_handle(&args.handle)?;
+    let workspace_id = if let Some(ctx) = ctx {
+        ctx.workspace_id.clone()
+    } else {
+        resolve_workspace_arg(&state.pool, args.target_workspace.as_deref()).await?
+    };
+    let user_id = new_id();
+    let now = now()?;
+    let creator = ctx
+        .map(|c| c.actor_id.clone())
+        .unwrap_or(get_actor_id_in_workspace(&state.pool, &workspace_id, "system").await?);
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("INSERT INTO users (user_id, workspace_id, handle, display_name, status, created_at, updated_at, metadata_json) VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5, '{}')")
+        .bind(&user_id)
+        .bind(&workspace_id)
+        .bind(&args.handle)
+        .bind(&args.display_name)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    record_event_tx(
+        &mut tx,
+        &workspace_id,
+        None,
+        "user",
+        &user_id,
+        None,
+        &creator,
+        "user.created",
+        json!({"handle": args.handle}),
+        ctx.map(|c| c.request_id.as_str()),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    get_user_view(&state.pool, &workspace_id, &args.handle).await
+}
+
+async fn list_users(pool: &SqlitePool, workspace_id: &str) -> Result<Vec<UserView>> {
+    let rows = sqlx::query("SELECT * FROM users WHERE workspace_id = ?1 ORDER BY handle ASC")
+        .bind(workspace_id)
+        .fetch_all(pool)
+        .await?;
+    rows.into_iter().map(user_from_row).collect()
+}
+
+async fn get_user_view(pool: &SqlitePool, workspace_id: &str, handle: &str) -> Result<UserView> {
+    let row = sqlx::query("SELECT * FROM users WHERE workspace_id = ?1 AND handle = ?2")
+        .bind(workspace_id)
+        .bind(handle)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| anyhow!("user not found: {handle}"))?;
+    user_from_row(row)
+}
+
+async fn disable_user(
+    state: &AppState,
+    workspace_id: &str,
+    handle: &str,
+    ctx: Option<&AuthContext>,
+) -> Result<UserView> {
+    let user_id: String =
+        sqlx::query_scalar("SELECT user_id FROM users WHERE workspace_id = ?1 AND handle = ?2")
+            .bind(workspace_id)
+            .bind(handle)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| anyhow!("user not found: {handle}"))?;
+    let now = now()?;
+    let actor_id = ctx
+        .map(|c| c.actor_id.clone())
+        .unwrap_or(get_actor_id_in_workspace(&state.pool, workspace_id, "system").await?);
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("UPDATE users SET status = 'disabled', updated_at = ?1 WHERE user_id = ?2")
+        .bind(&now)
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await?;
+    record_event_tx(
+        &mut tx,
+        workspace_id,
+        None,
+        "user",
+        &user_id,
+        None,
+        &actor_id,
+        "user.disabled",
+        json!({"handle": handle}),
+        ctx.map(|c| c.request_id.as_str()),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    get_user_view(&state.pool, workspace_id, handle).await
+}
+
+fn user_from_row(row: SqliteRow) -> Result<UserView> {
+    Ok(UserView {
+        id: row.try_get("user_id")?,
+        handle: row.try_get("handle")?,
+        display_name: row.try_get("display_name")?,
+        status: row.try_get("status")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        metadata: parse_json(row.try_get::<String, _>("metadata_json")?)?,
+    })
+}
+
 async fn create_actor(
     state: &AppState,
     args: &ActorCreateArgs,
@@ -1299,16 +1734,46 @@ async fn create_actor(
             .map_err(anyhow_from_tracker)?;
     }
     validate_actor_handle(&args.handle)?;
-    let workspace_id = get_workspace_id(&state.pool).await?;
+    let workspace_id = if let Some(ctx) = ctx {
+        ctx.workspace_id.clone()
+    } else {
+        resolve_workspace_arg(&state.pool, args.target_workspace.as_deref()).await?
+    };
     let actor_id = new_id();
     let now = now()?;
     let creator = ctx
         .map(|c| c.actor_id.clone())
-        .unwrap_or(get_actor_id(&state.pool, "system").await?);
+        .unwrap_or(get_actor_id_in_workspace(&state.pool, &workspace_id, "system").await?);
+    let user_handle = args.user.as_deref().or(match args.kind {
+        ActorKind::Human | ActorKind::Agent => Some(args.handle.as_str()),
+        ActorKind::Service | ActorKind::System => None,
+    });
     let mut tx = state.pool.begin().await?;
-    sqlx::query("INSERT INTO actors (actor_id, workspace_id, kind, handle, display_name, status, created_at, updated_at, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?6, '{}')")
+    let user_id = if let Some(user_handle) = user_handle {
+        sqlx::query("INSERT OR IGNORE INTO users (user_id, workspace_id, handle, display_name, status, created_at, updated_at, metadata_json) VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5, '{}')")
+            .bind(new_id())
+            .bind(&workspace_id)
+            .bind(user_handle)
+            .bind(&args.display_name)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        Some(
+            sqlx::query_scalar::<_, String>(
+                "SELECT user_id FROM users WHERE workspace_id = ?1 AND handle = ?2",
+            )
+            .bind(&workspace_id)
+            .bind(user_handle)
+            .fetch_one(&mut *tx)
+            .await?,
+        )
+    } else {
+        None
+    };
+    sqlx::query("INSERT INTO actors (actor_id, workspace_id, user_id, kind, handle, display_name, status, created_at, updated_at, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?7, '{}')")
         .bind(&actor_id)
         .bind(&workspace_id)
+        .bind(&user_id)
         .bind(args.kind.to_string())
         .bind(&args.handle)
         .bind(&args.display_name)
@@ -1340,18 +1805,23 @@ async fn create_actor(
     )
     .await?;
     tx.commit().await?;
-    get_actor_view(&state.pool, &args.handle).await
+    get_actor_view_in_workspace(&state.pool, &workspace_id, &args.handle).await
 }
 
-async fn list_actors(state: &AppState) -> Result<Vec<ActorView>> {
-    let rows = sqlx::query("SELECT * FROM actors ORDER BY handle ASC")
+async fn list_actors(state: &AppState, workspace_id: &str) -> Result<Vec<ActorView>> {
+    let rows = sqlx::query(
+        "SELECT a.*, u.handle user_handle, u.display_name user_display_name FROM actors a LEFT JOIN users u ON u.user_id = a.user_id WHERE a.workspace_id = ?1 ORDER BY a.handle ASC",
+    )
+        .bind(workspace_id)
         .fetch_all(&state.pool)
         .await?;
     rows.into_iter().map(actor_from_row).collect()
 }
 
 async fn get_actor_view(pool: &SqlitePool, handle: &str) -> Result<ActorView> {
-    let row = sqlx::query("SELECT * FROM actors WHERE handle = ?1")
+    let row = sqlx::query(
+        "SELECT a.*, u.handle user_handle, u.display_name user_display_name FROM actors a LEFT JOIN users u ON u.user_id = a.user_id WHERE a.handle = ?1 LIMIT 1",
+    )
         .bind(handle)
         .fetch_optional(pool)
         .await?
@@ -1359,13 +1829,38 @@ async fn get_actor_view(pool: &SqlitePool, handle: &str) -> Result<ActorView> {
     actor_from_row(row)
 }
 
+async fn get_actor_view_in_workspace(
+    pool: &SqlitePool,
+    workspace_id: &str,
+    handle: &str,
+) -> Result<ActorView> {
+    let row = sqlx::query(
+        "SELECT a.*, u.handle user_handle, u.display_name user_display_name FROM actors a LEFT JOIN users u ON u.user_id = a.user_id WHERE a.workspace_id = ?1 AND a.handle = ?2",
+    )
+    .bind(workspace_id)
+    .bind(handle)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| anyhow!("actor not found: {handle}"))?;
+    actor_from_row(row)
+}
+
 async fn disable_actor(state: &AppState, handle: &str) -> Result<ActorView> {
     let actor_id = get_actor_id(&state.pool, handle).await?;
     let now = now()?;
-    let workspace_id = get_workspace_id(&state.pool).await?;
-    let system_id = get_actor_id(&state.pool, "system").await?;
+    let workspace_id: String =
+        sqlx::query_scalar("SELECT workspace_id FROM actors WHERE actor_id = ?1")
+            .bind(&actor_id)
+            .fetch_one(&state.pool)
+            .await?;
+    let system_id = get_actor_id_in_workspace(&state.pool, &workspace_id, "system").await?;
     let mut tx = state.pool.begin().await?;
     sqlx::query("UPDATE actors SET status = 'disabled', updated_at = ?1 WHERE actor_id = ?2")
+        .bind(&now)
+        .bind(&actor_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE users SET status = 'disabled', updated_at = ?1 WHERE user_id = (SELECT user_id FROM actors WHERE actor_id = ?2)")
         .bind(&now)
         .bind(&actor_id)
         .execute(&mut *tx)
@@ -1385,7 +1880,44 @@ async fn disable_actor(state: &AppState, handle: &str) -> Result<ActorView> {
     )
     .await?;
     tx.commit().await?;
-    get_actor_view(&state.pool, handle).await
+    get_actor_view_in_workspace(&state.pool, &workspace_id, handle).await
+}
+
+async fn disable_actor_in_workspace(
+    state: &AppState,
+    workspace_id: &str,
+    handle: &str,
+) -> Result<ActorView> {
+    let actor_id = get_actor_id_in_workspace(&state.pool, workspace_id, handle).await?;
+    let now = now()?;
+    let system_id = get_actor_id_in_workspace(&state.pool, workspace_id, "system").await?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("UPDATE actors SET status = 'disabled', updated_at = ?1 WHERE actor_id = ?2")
+        .bind(&now)
+        .bind(&actor_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE users SET status = 'disabled', updated_at = ?1 WHERE user_id = (SELECT user_id FROM actors WHERE actor_id = ?2)")
+        .bind(&now)
+        .bind(&actor_id)
+        .execute(&mut *tx)
+        .await?;
+    record_event_tx(
+        &mut tx,
+        workspace_id,
+        None,
+        "actor",
+        &actor_id,
+        None,
+        &system_id,
+        "actor.disabled",
+        json!({"handle": handle}),
+        None,
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    get_actor_view_in_workspace(&state.pool, workspace_id, handle).await
 }
 
 async fn set_actor_role(
@@ -1399,16 +1931,20 @@ async fn set_actor_role(
             .map_err(anyhow_from_tracker)?;
     }
     validate_role(&args.role)?;
-    let actor_id = get_actor_id(&state.pool, &args.handle).await?;
-    let workspace_id = get_workspace_id(&state.pool).await?;
+    let workspace_id = if let Some(ctx) = ctx {
+        ctx.workspace_id.clone()
+    } else {
+        resolve_workspace_arg(&state.pool, args.target_workspace.as_deref()).await?
+    };
+    let actor_id = get_actor_id_in_workspace(&state.pool, &workspace_id, &args.handle).await?;
     let project_id = if let Some(project) = &args.project {
-        Some(get_project_id(&state.pool, project).await?)
+        Some(get_project_id_in_workspace(&state.pool, &workspace_id, project).await?)
     } else {
         None
     };
     let creator = ctx
         .map(|c| c.actor_id.clone())
-        .unwrap_or(get_actor_id(&state.pool, "system").await?);
+        .unwrap_or(get_actor_id_in_workspace(&state.pool, &workspace_id, "system").await?);
     let now = now()?;
     let mut tx = state.pool.begin().await?;
     let existing: Option<String> = if let Some(project_id) = &project_id {
@@ -1479,6 +2015,10 @@ fn actor_from_row(row: SqliteRow) -> Result<ActorView> {
         kind: row.try_get("kind")?,
         handle: row.try_get("handle")?,
         display_name: row.try_get("display_name")?,
+        user: optional_user(
+            row.try_get("user_handle")?,
+            row.try_get("user_display_name")?,
+        ),
         status: row.try_get("status")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
@@ -1502,11 +2042,17 @@ async fn create_token(
         .as_deref()
         .or_else(|| issuer.map(|ctx| ctx.actor_handle.as_str()))
         .ok_or_else(|| anyhow!("--actor is required"))?;
+    let workspace_id = if let Some(ctx) = issuer {
+        ctx.workspace_id.clone()
+    } else {
+        resolve_workspace_arg(&state.pool, args.target_workspace.as_deref()).await?
+    };
     if let Some(ctx) = issuer {
         authorize_token_create(state, ctx, actor_handle, args).await?;
     }
     let actor_row =
-        sqlx::query("SELECT actor_id, handle, display_name, status FROM actors WHERE handle = ?1")
+        sqlx::query("SELECT actor_id, handle, display_name, status FROM actors WHERE workspace_id = ?1 AND handle = ?2")
+            .bind(&workspace_id)
             .bind(actor_handle)
             .fetch_optional(&state.pool)
             .await?
@@ -1517,7 +2063,7 @@ async fn create_token(
     }
     for project in &args.projects {
         validate_project_key(project)?;
-        get_project_id(&state.pool, project).await?;
+        get_project_id_in_workspace(&state.pool, &workspace_id, project).await?;
     }
     let actor_id: String = actor_row.try_get("actor_id")?;
     let actor = ActorLite {
@@ -1529,8 +2075,7 @@ async fn create_token(
     let hash = token_hash(&state.secret, &raw)?;
     let now = now()?;
     let expires_at = parse_expires(args.expires_in.as_deref())?;
-    let workspace_id = get_workspace_id(&state.pool).await?;
-    let system_id = get_actor_id(&state.pool, "system").await?;
+    let system_id = get_actor_id_in_workspace(&state.pool, &workspace_id, "system").await?;
     let event_actor_id = issuer
         .map(|ctx| ctx.actor_id.clone())
         .unwrap_or(system_id.clone());
@@ -1608,7 +2153,7 @@ async fn authorize_token_create(
 
 async fn ensure_role_allows_scope(pool: &SqlitePool, ctx: &AuthContext, scope: &str) -> Result<()> {
     if scope == "admin:all" {
-        let role = effective_role(pool, &ctx.actor_id, None).await?;
+        let role = effective_role(pool, ctx, None).await?;
         if role.as_deref() == Some("owner") {
             return Ok(());
         }
@@ -1664,7 +2209,8 @@ async fn list_tokens_for_http(state: &AppState, ctx: &AuthContext) -> Result<Vec
         .await
         .map_err(anyhow_from_tracker)?;
     let rows = if can_manage_all_tokens(&state.pool, ctx).await? {
-        sqlx::query("SELECT token_id FROM tokens ORDER BY created_at DESC")
+        sqlx::query("SELECT t.token_id FROM tokens t JOIN actors a ON a.actor_id = t.actor_id WHERE a.workspace_id = ?1 ORDER BY t.created_at DESC")
+            .bind(&ctx.workspace_id)
             .fetch_all(&state.pool)
             .await?
     } else {
@@ -1682,7 +2228,7 @@ async fn list_tokens_for_http(state: &AppState, ctx: &AuthContext) -> Result<Vec
 }
 
 async fn can_manage_all_tokens(pool: &SqlitePool, ctx: &AuthContext) -> Result<bool> {
-    Ok(effective_role(pool, &ctx.actor_id, None).await?.as_deref() == Some("owner"))
+    Ok(effective_role(pool, ctx, None).await?.as_deref() == Some("owner"))
 }
 
 async fn revoke_token(
@@ -1709,8 +2255,12 @@ async fn revoke_token(
         }
     }
     let now = now()?;
-    let workspace_id = get_workspace_id(&state.pool).await?;
-    let system_id = get_actor_id(&state.pool, "system").await?;
+    let workspace_id = if let Some(ctx) = issuer {
+        ctx.workspace_id.clone()
+    } else {
+        resolve_token_workspace(&state.pool, token_id).await?
+    };
+    let system_id = get_actor_id_in_workspace(&state.pool, &workspace_id, "system").await?;
     let event_actor_id = issuer
         .map(|ctx| ctx.actor_id.clone())
         .unwrap_or(system_id.clone());
@@ -1765,6 +2315,63 @@ async fn get_token_summary(pool: &SqlitePool, token_id: &str) -> Result<TokenSum
     })
 }
 
+async fn current_identity_view(state: &AppState, ctx: &AuthContext) -> Result<CurrentIdentityView> {
+    let token_id = ctx
+        .token_id
+        .as_deref()
+        .ok_or_else(|| anyhow!("current token identity is required"))?;
+    let row = sqlx::query(
+        r#"
+        SELECT
+          a.actor_id,
+          a.handle,
+          a.display_name,
+          a.kind,
+          a.status,
+          t.token_id,
+          t.name token_name,
+          t.scopes_json,
+          t.project_allowlist_json,
+          t.expires_at,
+          t.revoked_at,
+          t.last_used_at,
+          p.key default_project
+        FROM tokens t
+        JOIN actors a ON a.actor_id = t.actor_id
+        JOIN workspaces w ON w.workspace_id = ?2
+        LEFT JOIN projects p ON p.project_id = w.default_project_id
+        WHERE t.token_id = ?1
+        "#,
+    )
+    .bind(token_id)
+    .bind(&ctx.workspace_id)
+    .fetch_one(&state.pool)
+    .await?;
+    Ok(CurrentIdentityView {
+        actor: CurrentActorView {
+            id: row.try_get("actor_id")?,
+            handle: row.try_get("handle")?,
+            display_name: row.try_get("display_name")?,
+            kind: row.try_get("kind")?,
+            status: row.try_get("status")?,
+        },
+        token: CurrentTokenView {
+            id: row.try_get("token_id")?,
+            name: row.try_get("token_name")?,
+            scopes: parse_json(row.try_get::<String, _>("scopes_json")?)?,
+            project_allowlist: parse_json(row.try_get::<String, _>("project_allowlist_json")?)?,
+            expires_at: row.try_get("expires_at")?,
+            revoked_at: row.try_get("revoked_at")?,
+            last_used_at: row.try_get("last_used_at")?,
+        },
+        workspace: CurrentWorkspaceView {
+            id: ctx.workspace_id.clone(),
+            name: ctx.workspace_name.clone(),
+            default_project: row.try_get("default_project")?,
+        },
+    })
+}
+
 async fn require_auth(
     state: &AppState,
     headers: &HeaderMap,
@@ -1775,9 +2382,28 @@ async fn require_auth(
     Ok(ctx)
 }
 
+async fn require_auth_in_workspace(
+    state: &AppState,
+    headers: &HeaderMap,
+    required_scope: &str,
+    workspace: &str,
+) -> std::result::Result<AuthContext, IssueTrackerError> {
+    let ctx = require_auth_any_with_workspace(state, headers, Some(workspace)).await?;
+    ensure_scope(&ctx, required_scope)?;
+    Ok(ctx)
+}
+
 async fn require_auth_any(
     state: &AppState,
     headers: &HeaderMap,
+) -> std::result::Result<AuthContext, IssueTrackerError> {
+    require_auth_any_with_workspace(state, headers, None).await
+}
+
+async fn require_auth_any_with_workspace(
+    state: &AppState,
+    headers: &HeaderMap,
+    requested_workspace: Option<&str>,
 ) -> std::result::Result<AuthContext, IssueTrackerError> {
     let auth = headers
         .get(header::AUTHORIZATION)
@@ -1786,12 +2412,12 @@ async fn require_auth_any(
     let token = auth
         .strip_prefix("Bearer ")
         .ok_or(IssueTrackerError::Unauthorized)?;
-    let ctx = resolve_token(state, token).await?;
+    let ctx = resolve_token(state, token, requested_workspace).await?;
     tracing::debug!(
         request.id = %ctx.request_id,
         actor.handle = %ctx.actor_handle,
         actor.kind = %ctx.actor_kind,
-        identity.id = ?ctx.identity_id,
+        token.id = ?ctx.token_id,
         external = %ctx.external,
         "authorized request"
     );
@@ -1801,10 +2427,11 @@ async fn require_auth_any(
 async fn resolve_token(
     state: &AppState,
     raw: &str,
+    requested_workspace: Option<&str>,
 ) -> std::result::Result<AuthContext, IssueTrackerError> {
     let hash = token_hash(&state.secret, raw).map_err(|_| IssueTrackerError::Unauthorized)?;
     let row = sqlx::query(
-        "SELECT t.token_id, t.scopes_json, t.project_allowlist_json, t.expires_at, t.revoked_at, a.actor_id, a.kind, a.handle, a.status FROM tokens t JOIN actors a ON a.actor_id = t.actor_id WHERE t.token_hash = ?1",
+        "SELECT t.token_id, t.scopes_json, t.project_allowlist_json, t.expires_at, t.revoked_at, a.actor_id, a.workspace_id actor_workspace_id, a.kind, a.handle, a.status FROM tokens t JOIN actors a ON a.actor_id = t.actor_id WHERE t.token_hash = ?1",
     )
     .bind(&hash)
     .fetch_optional(&state.pool)
@@ -1812,8 +2439,9 @@ async fn resolve_token(
     .ok_or(IssueTrackerError::Unauthorized)?;
     let actor_status: String = row.try_get("status")?;
     if actor_status != "active" {
-        return Err(IssueTrackerError::Forbidden {
-            required: "active actor".to_string(),
+        return Err(IssueTrackerError::ActorInactive {
+            handle: row.try_get("handle")?,
+            status: actor_status,
         });
     }
     let revoked_at: Option<String> = row.try_get("revoked_at")?;
@@ -1837,6 +2465,22 @@ async fn resolve_token(
         .execute(&state.pool)
         .await?;
     let kind: String = row.try_get("kind")?;
+    let actor_workspace_id: String = row.try_get("actor_workspace_id")?;
+    let workspace_id = if let Some(workspace) = requested_workspace {
+        get_workspace_id_by_name_or_id(&state.pool, workspace)
+            .await
+            .map_err(|_| IssueTrackerError::NotFound {
+                entity: "workspace".to_string(),
+                key: workspace.to_string(),
+            })?
+    } else {
+        actor_workspace_id
+    };
+    let workspace_name = get_workspace_name(&state.pool, &workspace_id)
+        .await
+        .map_err(|err| IssueTrackerError::Storage {
+            message: err.to_string(),
+        })?;
     Ok(AuthContext {
         request_id: new_id(),
         actor_id: row.try_get("actor_id")?,
@@ -1846,7 +2490,9 @@ async fn resolve_token(
                 message: err.to_string(),
             }
         })?,
-        identity_id: Some(token_id),
+        workspace_id,
+        workspace_name,
+        token_id: Some(token_id),
         scopes: parse_json::<Vec<String>>(row.try_get("scopes_json")?)
             .map_err(|err| IssueTrackerError::Storage {
                 message: err.to_string(),
@@ -1913,7 +2559,7 @@ async fn authorize(
             required: format!("agent policy denies {}", action.scope()),
         });
     }
-    let role = effective_role(pool, &ctx.actor_id, project_id).await?;
+    let role = effective_role(pool, ctx, project_id).await?;
     if role_allows(role.as_deref(), action) {
         Ok(())
     } else {
@@ -1925,14 +2571,14 @@ async fn authorize(
 
 async fn effective_role(
     pool: &SqlitePool,
-    actor_id: &str,
+    ctx: &AuthContext,
     project_id: Option<&str>,
 ) -> std::result::Result<Option<String>, IssueTrackerError> {
     if let Some(project_id) = project_id {
         if let Some(role) = sqlx::query_scalar::<_, String>(
             "SELECT role FROM memberships WHERE actor_id = ?1 AND project_id = ?2",
         )
-        .bind(actor_id)
+        .bind(&ctx.actor_id)
         .bind(project_id)
         .fetch_optional(pool)
         .await?
@@ -1941,9 +2587,10 @@ async fn effective_role(
         }
     }
     Ok(sqlx::query_scalar::<_, String>(
-        "SELECT role FROM memberships WHERE actor_id = ?1 AND project_id IS NULL",
+        "SELECT role FROM memberships WHERE actor_id = ?1 AND workspace_id = ?2 AND project_id IS NULL",
     )
-    .bind(actor_id)
+    .bind(&ctx.actor_id)
+    .bind(&ctx.workspace_id)
     .fetch_optional(pool)
     .await?)
 }
@@ -2013,7 +2660,7 @@ async fn create_project(
         .await
         .map_err(anyhow_from_tracker)?;
     validate_project_key(&input.key)?;
-    let workspace_id = get_workspace_id(&state.pool).await?;
+    let workspace_id = ctx.workspace_id.clone();
     let project_id = new_id();
     let now = now()?;
     let mut tx = state.pool.begin().await?;
@@ -2042,7 +2689,7 @@ async fn create_project(
     )
     .await?;
     tx.commit().await?;
-    get_project_view(&state.pool, &input.key).await
+    get_project_view(&state.pool, &ctx.workspace_id, &input.key).await
 }
 
 async fn update_project(
@@ -2051,7 +2698,7 @@ async fn update_project(
     key: &str,
     input: UpdateProjectInput,
 ) -> Result<ProjectView> {
-    let current = project_lookup(&state.pool, key).await?;
+    let current = project_lookup(&state.pool, &ctx.workspace_id, key).await?;
     authorize(
         &state.pool,
         ctx,
@@ -2076,7 +2723,7 @@ async fn update_project(
         .transpose()?
         .unwrap_or(old_metadata);
     let now = now()?;
-    let workspace_id = get_workspace_id(&state.pool).await?;
+    let workspace_id = ctx.workspace_id.clone();
     let mut tx = state.pool.begin().await?;
     sqlx::query("UPDATE projects SET name = ?1, status = ?2, metadata_json = ?3, updated_at = ?4 WHERE project_id = ?5")
         .bind(&name)
@@ -2088,7 +2735,7 @@ async fn update_project(
         .await?;
     record_event_tx(&mut tx, &workspace_id, Some(&current.project_id), "project", &current.project_id, None, &ctx.actor_id, if status == "archived" { "project.archived" } else { "project.updated" }, json!({"changes": {"name": {"from": old_name, "to": name}, "status": {"from": old_status, "to": status}}}), Some(&ctx.request_id), None).await?;
     tx.commit().await?;
-    get_project_view(&state.pool, key).await
+    get_project_view(&state.pool, &ctx.workspace_id, key).await
 }
 
 async fn validate_create_issue_input(
@@ -2143,7 +2790,7 @@ async fn prepare_create_issue_input(
     }
     json_string(&input.metadata)?;
     validate_external(&input.external)?;
-    let project = project_lookup(&state.pool, &project_key).await?;
+    let project = project_lookup(&state.pool, &ctx.workspace_id, &project_key).await?;
     authorize(
         &state.pool,
         ctx,
@@ -2154,12 +2801,12 @@ async fn prepare_create_issue_input(
     .await
     .map_err(anyhow_from_tracker)?;
     let assignee_id = if let Some(handle) = &input.assignee {
-        Some(get_active_actor_id(&state.pool, handle).await?)
+        Some(get_active_assignee_id(&state.pool, &ctx.workspace_id, handle).await?)
     } else {
         None
     };
     Ok(PreparedCreateIssue {
-        workspace_id: get_workspace_id(&state.pool).await?,
+        workspace_id: ctx.workspace_id.clone(),
         project_id: project.project_id,
         project_key: project.key,
         assignee_id,
@@ -2198,7 +2845,7 @@ async fn create_issue_tx(
     .fetch_one(&mut **tx)
     .await?;
     let key = format!("{}-{}", prepared.project_key, number);
-    sqlx::query("INSERT INTO issues (issue_id, project_id, number, key, title, body, status, priority, assignee_actor_id, reporter_actor_id, created_at, updated_at, metadata_json, external_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13)")
+    sqlx::query("INSERT INTO issues (issue_id, project_id, number, key, title, body, status, priority, assignee_user_id, reporter_actor_id, created_at, updated_at, metadata_json, external_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13)")
         .bind(&issue_id)
         .bind(&prepared.project_id)
         .bind(number)
@@ -2245,7 +2892,7 @@ async fn update_issue_with_action(
     input: UpdateIssueInput,
     action: Action,
 ) -> Result<IssueView> {
-    let issue = issue_lookup(&state.pool, key).await?;
+    let issue = issue_lookup(&state.pool, &ctx.workspace_id, key).await?;
     ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
     authorize(
         &state.pool,
@@ -2263,7 +2910,7 @@ async fn update_issue_with_action(
     let old_title: String = row.try_get("title")?;
     let old_body: String = row.try_get("body")?;
     let old_priority: Option<String> = row.try_get("priority")?;
-    let old_assignee: Option<String> = row.try_get("assignee_actor_id")?;
+    let old_assignee: Option<String> = row.try_get("assignee_user_id")?;
     let title = input.title.unwrap_or(old_title.clone());
     if title.trim().is_empty() {
         return Err(anyhow!("title is required"));
@@ -2277,7 +2924,9 @@ async fn update_issue_with_action(
         validate_priority(state, priority)?;
     }
     let assignee = match input.assignee {
-        Some(Some(handle)) => Some(get_active_actor_id(&state.pool, &handle).await?),
+        Some(Some(handle)) => {
+            Some(get_active_assignee_id(&state.pool, &ctx.workspace_id, &handle).await?)
+        }
         Some(None) => None,
         None => old_assignee.clone(),
     };
@@ -2288,7 +2937,7 @@ async fn update_issue_with_action(
     };
     let now = now()?;
     let mut tx = state.pool.begin().await?;
-    sqlx::query("UPDATE issues SET title = ?1, body = ?2, priority = ?3, assignee_actor_id = ?4, metadata_json = ?5, updated_at = ?6 WHERE issue_id = ?7")
+    sqlx::query("UPDATE issues SET title = ?1, body = ?2, priority = ?3, assignee_user_id = ?4, metadata_json = ?5, updated_at = ?6 WHERE issue_id = ?7")
         .bind(&title)
         .bind(&body)
         .bind(&priority)
@@ -2298,7 +2947,7 @@ async fn update_issue_with_action(
         .bind(&issue.issue_id)
         .execute(&mut *tx)
         .await?;
-    record_event_tx(&mut tx, &issue.workspace_id, Some(&issue.project_id), "issue", &issue.issue_id, Some(&issue.issue_id), &ctx.actor_id, "issue.updated", json!({"changes": {"title": {"from": old_title, "to": title}, "priority": {"from": old_priority, "to": priority}, "assignee_actor_id": {"from": old_assignee, "to": assignee}}}), Some(&ctx.request_id), None).await?;
+    record_event_tx(&mut tx, &issue.workspace_id, Some(&issue.project_id), "issue", &issue.issue_id, Some(&issue.issue_id), &ctx.actor_id, "issue.updated", json!({"changes": {"title": {"from": old_title, "to": title}, "priority": {"from": old_priority, "to": priority}, "assignee_user_id": {"from": old_assignee, "to": assignee}}}), Some(&ctx.request_id), None).await?;
     update_search_tx(&mut tx, &issue.issue_id).await?;
     tx.commit().await?;
     get_issue_view(&state.pool, key, ctx).await
@@ -2310,7 +2959,7 @@ async fn change_status(
     key: &str,
     input: StatusInput,
 ) -> Result<IssueView> {
-    let issue = issue_lookup(&state.pool, key).await?;
+    let issue = issue_lookup(&state.pool, &ctx.workspace_id, key).await?;
     ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
     authorize(
         &state.pool,
@@ -2384,7 +3033,7 @@ async fn assign_issue(
 }
 
 async fn archive_issue(state: &AppState, ctx: &AuthContext, key: &str) -> Result<IssueView> {
-    let issue = issue_lookup(&state.pool, key).await?;
+    let issue = issue_lookup(&state.pool, &ctx.workspace_id, key).await?;
     ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
     authorize(
         &state.pool,
@@ -2432,7 +3081,7 @@ async fn add_comment(
     if input.body.len() > 1024 * 1024 {
         return Err(anyhow!("comment.body exceeds 1 MiB"));
     }
-    let issue = issue_lookup(&state.pool, key).await?;
+    let issue = issue_lookup(&state.pool, &ctx.workspace_id, key).await?;
     ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
     authorize(
         &state.pool,
@@ -2480,7 +3129,7 @@ async fn list_comments(
     key: &str,
     query: &ListQuery,
 ) -> Result<Page<CommentView>> {
-    let issue = issue_lookup(&state.pool, key).await?;
+    let issue = issue_lookup(&state.pool, &ctx.workspace_id, key).await?;
     ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
     authorize(
         &state.pool,
@@ -2625,7 +3274,7 @@ async fn set_external_refs(
     external: Value,
 ) -> Result<IssueView> {
     validate_external(&external)?;
-    let issue = issue_lookup(&state.pool, key).await?;
+    let issue = issue_lookup(&state.pool, &ctx.workspace_id, key).await?;
     ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
     authorize(
         &state.pool,
@@ -2671,7 +3320,7 @@ async fn create_label(state: &AppState, ctx: &AuthContext, input: LabelInput) ->
         .await
         .map_err(anyhow_from_tracker)?;
     validate_label_name(&input.name)?;
-    let workspace_id = get_workspace_id(&state.pool).await?;
+    let workspace_id = ctx.workspace_id.clone();
     let label_id = new_id();
     let now = now()?;
     let mut tx = state.pool.begin().await?;
@@ -2699,7 +3348,7 @@ async fn create_label(state: &AppState, ctx: &AuthContext, input: LabelInput) ->
     )
     .await?;
     tx.commit().await?;
-    get_label_view(&state.pool, &input.name).await
+    get_label_view(&state.pool, &ctx.workspace_id, &input.name).await
 }
 
 async fn add_label_to_issue(
@@ -2708,7 +3357,7 @@ async fn add_label_to_issue(
     key: &str,
     label: &str,
 ) -> Result<IssueView> {
-    let issue = issue_lookup(&state.pool, key).await?;
+    let issue = issue_lookup(&state.pool, &ctx.workspace_id, key).await?;
     ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
     authorize(
         &state.pool,
@@ -2754,7 +3403,7 @@ async fn remove_label_from_issue(
     key: &str,
     label: &str,
 ) -> Result<IssueView> {
-    let issue = issue_lookup(&state.pool, key).await?;
+    let issue = issue_lookup(&state.pool, &ctx.workspace_id, key).await?;
     ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
     authorize(
         &state.pool,
@@ -2765,7 +3414,7 @@ async fn remove_label_from_issue(
     )
     .await
     .map_err(anyhow_from_tracker)?;
-    let label_id = get_label_id(&state.pool, label).await?;
+    let label_id = get_label_id(&state.pool, &ctx.workspace_id, label).await?;
     let mut tx = state.pool.begin().await?;
     sqlx::query("DELETE FROM issue_labels WHERE issue_id = ?1 AND label_id = ?2")
         .bind(&issue.issue_id)
@@ -2801,8 +3450,8 @@ async fn link_issue(
         return Err(anyhow!("source and target issue must differ"));
     }
     validate_link_type(&input.link_type)?;
-    let source = issue_lookup(&state.pool, key).await?;
-    let target = issue_lookup(&state.pool, &input.target).await?;
+    let source = issue_lookup(&state.pool, &ctx.workspace_id, key).await?;
+    let target = issue_lookup(&state.pool, &ctx.workspace_id, &input.target).await?;
     ensure_project_allowed(ctx, &source.project_key).map_err(anyhow_from_tracker)?;
     ensure_project_allowed(ctx, &target.project_key).map_err(anyhow_from_tracker)?;
     authorize(
@@ -2852,7 +3501,7 @@ async fn link_issue(
 }
 
 async fn list_links(state: &AppState, ctx: &AuthContext, key: &str) -> Result<Vec<LinkView>> {
-    let issue = issue_lookup(&state.pool, key).await?;
+    let issue = issue_lookup(&state.pool, &ctx.workspace_id, key).await?;
     ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
     authorize(
         &state.pool,
@@ -2891,13 +3540,15 @@ async fn list_issues(
           GROUP_CONCAT(l.name, char(31)) labels_csv
         FROM issues i
         JOIN projects p ON p.project_id = i.project_id
-        LEFT JOIN actors aa ON aa.actor_id = i.assignee_actor_id
+        LEFT JOIN users aa ON aa.user_id = i.assignee_user_id
         LEFT JOIN actors ra ON ra.actor_id = i.reporter_actor_id
         LEFT JOIN issue_labels il ON il.issue_id = i.issue_id
         LEFT JOIN labels l ON l.label_id = il.label_id
         WHERE 1=1
         "#,
     );
+    qb.push(" AND p.workspace_id = ")
+        .push_bind(&ctx.workspace_id);
     let archived = query.archived.unwrap_or(false);
     if !archived {
         qb.push(" AND i.archived_at IS NULL");
@@ -2986,11 +3637,12 @@ async fn get_issue_view(pool: &SqlitePool, key: &str, ctx: &AuthContext) -> Resu
           ra.handle reporter_handle, ra.display_name reporter_display_name
         FROM issues i
         JOIN projects p ON p.project_id = i.project_id
-        LEFT JOIN actors aa ON aa.actor_id = i.assignee_actor_id
+        LEFT JOIN users aa ON aa.user_id = i.assignee_user_id
         LEFT JOIN actors ra ON ra.actor_id = i.reporter_actor_id
-        WHERE i.key = ?1
+        WHERE p.workspace_id = ?1 AND i.key = ?2
         "#,
     )
+    .bind(&ctx.workspace_id)
     .bind(key)
     .fetch_optional(pool)
     .await?
@@ -3029,7 +3681,7 @@ fn issue_from_row_with_labels(
             .filter(|label| !label.is_empty())
             .map(str::to_string)
             .collect(),
-        assignee: optional_actor(
+        assignee: optional_user(
             row.try_get("assignee_handle")?,
             row.try_get("assignee_display_name")?,
         ),
@@ -3088,6 +3740,8 @@ async fn list_events(
         qb.push(" LEFT JOIN projects p ON p.project_id = e.project_id");
     }
     qb.push(" WHERE 1=1");
+    qb.push(" AND e.workspace_id = ")
+        .push_bind(&ctx.workspace_id);
     if let Some(issue_id) = issue_id {
         qb.push(" AND e.issue_id = ").push_bind(issue_id);
     } else {
@@ -3150,8 +3804,9 @@ async fn get_event_view(pool: &SqlitePool, event_id: &str) -> Result<EventView> 
     })
 }
 
-async fn get_project_view(pool: &SqlitePool, key: &str) -> Result<ProjectView> {
-    let row = sqlx::query("SELECT * FROM projects WHERE key = ?1")
+async fn get_project_view(pool: &SqlitePool, workspace_id: &str, key: &str) -> Result<ProjectView> {
+    let row = sqlx::query("SELECT * FROM projects WHERE workspace_id = ?1 AND key = ?2")
+        .bind(workspace_id)
         .bind(key)
         .fetch_optional(pool)
         .await?
@@ -3184,8 +3839,9 @@ fn label_from_row(row: SqliteRow) -> Result<LabelView> {
     })
 }
 
-async fn get_label_view(pool: &SqlitePool, name: &str) -> Result<LabelView> {
-    let row = sqlx::query("SELECT * FROM labels WHERE name = ?1")
+async fn get_label_view(pool: &SqlitePool, workspace_id: &str, name: &str) -> Result<LabelView> {
+    let row = sqlx::query("SELECT * FROM labels WHERE workspace_id = ?1 AND name = ?2")
+        .bind(workspace_id)
         .bind(name)
         .fetch_one(pool)
         .await?;
@@ -3229,8 +3885,9 @@ struct IssueLookup {
     status: String,
 }
 
-async fn issue_lookup(pool: &SqlitePool, key: &str) -> Result<IssueLookup> {
-    let row = sqlx::query("SELECT i.issue_id, i.status, i.project_id, p.workspace_id, p.key project_key FROM issues i JOIN projects p ON p.project_id = i.project_id WHERE i.key = ?1")
+async fn issue_lookup(pool: &SqlitePool, workspace_id: &str, key: &str) -> Result<IssueLookup> {
+    let row = sqlx::query("SELECT i.issue_id, i.status, i.project_id, p.workspace_id, p.key project_key FROM issues i JOIN projects p ON p.project_id = i.project_id WHERE p.workspace_id = ?1 AND i.key = ?2")
+        .bind(workspace_id)
         .bind(key)
         .fetch_optional(pool)
         .await?
@@ -3250,9 +3907,10 @@ struct ProjectLookup {
     key: String,
 }
 
-async fn project_lookup(pool: &SqlitePool, key: &str) -> Result<ProjectLookup> {
+async fn project_lookup(pool: &SqlitePool, workspace_id: &str, key: &str) -> Result<ProjectLookup> {
     let row =
-        sqlx::query("SELECT project_id, key FROM projects WHERE key = ?1 AND status != 'archived'")
+        sqlx::query("SELECT project_id, key FROM projects WHERE workspace_id = ?1 AND key = ?2 AND status != 'archived'")
+            .bind(workspace_id)
             .bind(key)
             .fetch_optional(pool)
             .await?
@@ -3271,8 +3929,57 @@ async fn get_workspace_id(pool: &SqlitePool) -> Result<String> {
     )
 }
 
+async fn get_workspace_id_by_name_or_id(pool: &SqlitePool, workspace: &str) -> Result<String> {
+    sqlx::query_scalar(
+        "SELECT workspace_id FROM workspaces WHERE workspace_id = ?1 OR name = ?1 LIMIT 1",
+    )
+    .bind(workspace)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| anyhow!("workspace not found: {workspace}"))
+}
+
+async fn get_workspace_name(pool: &SqlitePool, workspace_id: &str) -> Result<String> {
+    sqlx::query_scalar("SELECT name FROM workspaces WHERE workspace_id = ?1")
+        .bind(workspace_id)
+        .fetch_one(pool)
+        .await
+        .map_err(Into::into)
+}
+
+async fn resolve_token_workspace(pool: &SqlitePool, token_id: &str) -> Result<String> {
+    sqlx::query_scalar(
+        "SELECT a.workspace_id FROM tokens t JOIN actors a ON a.actor_id = t.actor_id WHERE t.token_id = ?1",
+    )
+    .bind(token_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| anyhow!("token not found: {token_id}"))
+}
+
+async fn resolve_workspace_arg(pool: &SqlitePool, workspace: Option<&str>) -> Result<String> {
+    if let Some(workspace) = workspace {
+        get_workspace_id_by_name_or_id(pool, workspace).await
+    } else {
+        get_workspace_id(pool).await
+    }
+}
+
 async fn get_project_id(pool: &SqlitePool, key: &str) -> Result<String> {
     sqlx::query_scalar("SELECT project_id FROM projects WHERE key = ?1")
+        .bind(key)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| anyhow!("project not found: {key}"))
+}
+
+async fn get_project_id_in_workspace(
+    pool: &SqlitePool,
+    workspace_id: &str,
+    key: &str,
+) -> Result<String> {
+    sqlx::query_scalar("SELECT project_id FROM projects WHERE workspace_id = ?1 AND key = ?2")
+        .bind(workspace_id)
         .bind(key)
         .fetch_optional(pool)
         .await?
@@ -3287,12 +3994,46 @@ async fn get_actor_id(pool: &SqlitePool, handle: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("actor not found: {handle}"))
 }
 
-async fn get_active_actor_id(pool: &SqlitePool, handle: &str) -> Result<String> {
-    sqlx::query_scalar("SELECT actor_id FROM actors WHERE handle = ?1 AND status = 'active'")
+async fn get_actor_id_in_workspace(
+    pool: &SqlitePool,
+    workspace_id: &str,
+    handle: &str,
+) -> Result<String> {
+    sqlx::query_scalar("SELECT actor_id FROM actors WHERE workspace_id = ?1 AND handle = ?2")
+        .bind(workspace_id)
         .bind(handle)
         .fetch_optional(pool)
         .await?
-        .ok_or_else(|| anyhow!("active actor not found: {handle}"))
+        .ok_or_else(|| anyhow!("actor not found: {handle}"))
+}
+
+async fn get_active_assignee_id(
+    pool: &SqlitePool,
+    workspace_id: &str,
+    handle: &str,
+) -> Result<String> {
+    let row =
+        sqlx::query("SELECT user_id, status FROM users WHERE workspace_id = ?1 AND handle = ?2")
+            .bind(workspace_id)
+            .bind(handle)
+            .fetch_optional(pool)
+            .await?;
+    let Some(row) = row else {
+        return Err(IssueTrackerError::Validation {
+            field: "assignee".to_string(),
+            message: format!("active user not found: {handle}"),
+        }
+        .into());
+    };
+    let status: String = row.try_get("status")?;
+    if status != "active" {
+        return Err(IssueTrackerError::Validation {
+            field: "assignee".to_string(),
+            message: format!("user is not active: {handle}"),
+        }
+        .into());
+    }
+    Ok(row.try_get("user_id")?)
 }
 
 async fn issue_labels(pool: &SqlitePool, issue_id: &str) -> Result<Vec<String>> {
@@ -3305,8 +4046,9 @@ async fn issue_labels(pool: &SqlitePool, issue_id: &str) -> Result<Vec<String>> 
         .collect()
 }
 
-async fn get_label_id(pool: &SqlitePool, name: &str) -> Result<String> {
-    sqlx::query_scalar("SELECT label_id FROM labels WHERE name = ?1")
+async fn get_label_id(pool: &SqlitePool, workspace_id: &str, name: &str) -> Result<String> {
+    sqlx::query_scalar("SELECT label_id FROM labels WHERE workspace_id = ?1 AND name = ?2")
+        .bind(workspace_id)
         .bind(name)
         .fetch_optional(pool)
         .await?
@@ -3440,7 +4182,7 @@ async fn record_system_event(
     payload: Value,
 ) -> Result<()> {
     let workspace_id = get_workspace_id(&state.pool).await?;
-    let system_id = get_actor_id(&state.pool, "system").await?;
+    let system_id = get_actor_id_in_workspace(&state.pool, &workspace_id, "system").await?;
     record_event_pool(
         &state.pool,
         &workspace_id,
@@ -3483,12 +4225,17 @@ fn import_preview(file: &Path) -> Result<Value> {
 
 async fn import_run(state: &AppState, file: &Path) -> Result<Value> {
     let items = parse_import_file(file)?;
+    let workspace_id = get_workspace_id(&state.pool).await?;
+    let workspace_name = get_workspace_name(&state.pool, &workspace_id).await?;
+    let system_actor_id = get_actor_id_in_workspace(&state.pool, &workspace_id, "system").await?;
     let system = AuthContext {
         request_id: new_id(),
-        actor_id: get_actor_id(&state.pool, "system").await?,
+        actor_id: system_actor_id.clone(),
         actor_handle: "system".to_string(),
         actor_kind: ActorKind::System,
-        identity_id: None,
+        workspace_id: workspace_id.clone(),
+        workspace_name,
+        token_id: None,
         scopes: ["admin:all".to_string()].into_iter().collect(),
         project_allowlist: HashSet::new(),
         external: json!({}),
@@ -3503,7 +4250,6 @@ async fn import_run(state: &AppState, file: &Path) -> Result<Value> {
         create_issue_tx(state, &system, issue, prepared, &mut tx).await?;
         created += 1;
     }
-    let workspace_id = get_workspace_id(&state.pool).await?;
     record_event_tx(
         &mut tx,
         &workspace_id,
@@ -3691,7 +4437,7 @@ async fn export_table_jsonl(pool: &SqlitePool, table: &str, output: &Path) -> Re
             "body",
             "status",
             "priority",
-            "assignee_actor_id",
+            "assignee_user_id",
             "reporter_actor_id",
             "created_at",
             "updated_at",
@@ -3743,8 +4489,6 @@ async fn export_table_jsonl(pool: &SqlitePool, table: &str, output: &Path) -> Re
             "entity_id",
             "issue_id",
             "actor_id",
-            "identity_id",
-            "delegated_by_actor_id",
             "action",
             "payload_json",
             "created_at",

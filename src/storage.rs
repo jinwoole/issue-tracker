@@ -43,6 +43,19 @@ CREATE TABLE IF NOT EXISTS workspaces (
   updated_at TEXT NOT NULL,
   metadata_json TEXT NOT NULL DEFAULT '{}'
 );
+CREATE TABLE IF NOT EXISTS users (
+  user_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  handle TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  UNIQUE(workspace_id, handle),
+  CHECK(status IN ('active', 'disabled')),
+  FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
+);
 CREATE TABLE IF NOT EXISTS projects (
   project_id TEXT PRIMARY KEY,
   workspace_id TEXT NOT NULL,
@@ -59,6 +72,7 @@ CREATE TABLE IF NOT EXISTS projects (
 CREATE TABLE IF NOT EXISTS actors (
   actor_id TEXT PRIMARY KEY,
   workspace_id TEXT NOT NULL,
+  user_id TEXT,
   kind TEXT NOT NULL,
   handle TEXT NOT NULL,
   display_name TEXT NOT NULL,
@@ -69,20 +83,8 @@ CREATE TABLE IF NOT EXISTS actors (
   UNIQUE(workspace_id, handle),
   CHECK(kind IN ('human', 'agent', 'service', 'system')),
   CHECK(status IN ('active', 'disabled')),
-  FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
-);
-CREATE TABLE IF NOT EXISTS identities (
-  identity_id TEXT PRIMARY KEY,
-  actor_id TEXT NOT NULL,
-  provider TEXT NOT NULL,
-  subject TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  last_used_at TEXT,
-  disabled_at TEXT,
-  metadata_json TEXT NOT NULL DEFAULT '{}',
-  UNIQUE(provider, subject),
-  CHECK(provider IN ('local', 'api_token', 'mcp_http', 'system')),
-  FOREIGN KEY(actor_id) REFERENCES actors(actor_id)
+  FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id),
+  FOREIGN KEY(user_id) REFERENCES users(user_id)
 );
 CREATE TABLE IF NOT EXISTS memberships (
   membership_id TEXT PRIMARY KEY,
@@ -123,7 +125,7 @@ CREATE TABLE IF NOT EXISTS issues (
   body TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL,
   priority TEXT,
-  assignee_actor_id TEXT,
+  assignee_user_id TEXT,
   reporter_actor_id TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -132,9 +134,9 @@ CREATE TABLE IF NOT EXISTS issues (
   metadata_json TEXT NOT NULL DEFAULT '{}',
   external_json TEXT NOT NULL DEFAULT '{}',
   UNIQUE(project_id, number),
-  UNIQUE(key),
+  UNIQUE(project_id, key),
   FOREIGN KEY(project_id) REFERENCES projects(project_id),
-  FOREIGN KEY(assignee_actor_id) REFERENCES actors(actor_id),
+  FOREIGN KEY(assignee_user_id) REFERENCES users(user_id),
   FOREIGN KEY(reporter_actor_id) REFERENCES actors(actor_id)
 );
 CREATE TABLE IF NOT EXISTS comments (
@@ -195,8 +197,6 @@ CREATE TABLE IF NOT EXISTS events (
   entity_id TEXT NOT NULL,
   issue_id TEXT,
   actor_id TEXT NOT NULL,
-  identity_id TEXT,
-  delegated_by_actor_id TEXT,
   action TEXT NOT NULL,
   payload_json TEXT NOT NULL,
   created_at TEXT NOT NULL,
@@ -220,9 +220,11 @@ CREATE TABLE IF NOT EXISTS config_snapshots (
   FOREIGN KEY(created_by_actor_id) REFERENCES actors(actor_id)
 );
 CREATE INDEX IF NOT EXISTS idx_projects_workspace ON projects(workspace_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_workspaces_name ON workspaces(name);
+CREATE INDEX IF NOT EXISTS idx_users_workspace_handle ON users(workspace_id, handle);
 CREATE INDEX IF NOT EXISTS idx_actors_workspace_handle ON actors(workspace_id, handle);
 CREATE INDEX IF NOT EXISTS idx_issues_project_status ON issues(project_id, status);
-CREATE INDEX IF NOT EXISTS idx_issues_assignee ON issues(assignee_actor_id);
+CREATE INDEX IF NOT EXISTS idx_issues_assignee_user ON issues(assignee_user_id);
 CREATE INDEX IF NOT EXISTS idx_issues_reporter ON issues(reporter_actor_id);
 CREATE INDEX IF NOT EXISTS idx_issues_updated_at ON issues(updated_at);
 CREATE INDEX IF NOT EXISTS idx_issues_created_at ON issues(created_at);

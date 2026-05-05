@@ -69,6 +69,19 @@ pub(crate) fn optional_actor(
     }
 }
 
+pub(crate) fn optional_user(
+    handle: Option<String>,
+    display_name: Option<String>,
+) -> Option<UserLite> {
+    match (handle, display_name) {
+        (Some(handle), Some(display_name)) => Some(UserLite {
+            handle,
+            display_name,
+        }),
+        _ => None,
+    }
+}
+
 pub(crate) fn page_params(query: &ListQuery) -> Result<(i64, i64)> {
     let limit = query.limit.unwrap_or(50).clamp(1, 100);
     let offset = match query.cursor.as_deref() {

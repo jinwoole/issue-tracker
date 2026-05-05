@@ -49,7 +49,7 @@ $ issue-tracker token create --actor ci-bot --scope issue:create --scope issue:r
 
 ### Create Issue
 ```bash
-curl -X POST http://127.0.0.1:8787/api/v1/issues \
+curl -X POST http://127.0.0.1:8787/api/v1/workspaces/personal/issues \
   -H "Authorization: Bearer <TOKEN>" \
   -H "Content-Type: application/json" \
   -d '{"title": "Test Issue", "body": "Description"}'

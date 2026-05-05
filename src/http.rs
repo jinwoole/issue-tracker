@@ -3,79 +3,110 @@ use super::*;
 pub(crate) async fn serve_http(mut state: AppState, addr: SocketAddr) -> Result<()> {
     state.bind_addr = Some(addr);
     let state = Arc::new(state);
+    let mcp = mcp_service(state.clone());
     let app = Router::new()
-        .route("/mcp", get(http_mcp_get).post(http_mcp_post))
+        .nest_service("/mcp", mcp)
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/openapi.json", get(openapi))
-        .route("/api/v1/workspace", get(http_workspace))
+        .route("/api/v1/auth/me", get(http_auth_me))
         .route(
-            "/api/v1/projects",
-            get(http_list_projects).post(http_create_project),
+            "/api/v1/workspaces",
+            get(http_list_workspaces).post(http_create_workspace),
+        )
+        .route("/api/v1/workspaces/:workspace", get(http_get_workspace))
+        .route(
+            "/api/v1/workspaces/:workspace/projects",
+            get(http_list_workspace_projects).post(http_create_workspace_project),
         )
         .route(
-            "/api/v1/projects/:project_key",
-            get(http_get_project).patch(http_update_project),
+            "/api/v1/workspaces/:workspace/projects/:project_key",
+            get(http_get_workspace_project).patch(http_update_workspace_project),
         )
         .route(
-            "/api/v1/projects/:project_key/archive",
-            post(http_archive_project),
+            "/api/v1/workspaces/:workspace/projects/:project_key/archive",
+            post(http_archive_workspace_project),
         )
         .route(
-            "/api/v1/issues",
-            get(http_list_issues).post(http_create_issue),
+            "/api/v1/workspaces/:workspace/users",
+            get(http_list_workspace_users).post(http_create_workspace_user),
         )
         .route(
-            "/api/v1/issues/:issue_key",
-            get(http_get_issue).patch(http_update_issue),
-        )
-        .route("/api/v1/issues/:issue_key/status", post(http_change_status))
-        .route("/api/v1/issues/:issue_key/assign", post(http_assign_issue))
-        .route(
-            "/api/v1/issues/:issue_key/archive",
-            post(http_archive_issue),
+            "/api/v1/workspaces/:workspace/actors",
+            get(http_list_workspace_actors).post(http_create_workspace_actor),
         )
         .route(
-            "/api/v1/issues/:issue_key/external",
-            post(http_set_external),
+            "/api/v1/workspaces/:workspace/issues",
+            get(http_list_workspace_issues).post(http_create_workspace_issue),
         )
         .route(
-            "/api/v1/issues/:issue_key/comments",
-            get(http_list_comments).post(http_add_comment),
-        )
-        .route("/api/v1/comments/:comment_id", patch(http_update_comment))
-        .route(
-            "/api/v1/comments/:comment_id/archive",
-            post(http_archive_comment),
+            "/api/v1/workspaces/:workspace/issues/:issue_key",
+            get(http_get_workspace_issue).patch(http_update_workspace_issue),
         )
         .route(
-            "/api/v1/labels",
-            get(http_list_labels).post(http_create_label),
-        )
-        .route("/api/v1/issues/:issue_key/labels", post(http_add_label))
-        .route(
-            "/api/v1/issues/:issue_key/labels/:label_name",
-            delete(http_remove_label),
+            "/api/v1/workspaces/:workspace/issues/:issue_key/assign",
+            post(http_assign_workspace_issue),
         )
         .route(
-            "/api/v1/issues/:issue_key/links",
-            get(http_list_links).post(http_link_issue),
+            "/api/v1/workspaces/:workspace/issues/:issue_key/status",
+            post(http_change_workspace_status),
         )
         .route(
-            "/api/v1/actors",
-            get(http_list_actors).post(http_create_actor),
+            "/api/v1/workspaces/:workspace/issues/:issue_key/archive",
+            post(http_archive_workspace_issue),
         )
-        .route("/api/v1/actors/:handle", get(http_get_actor))
-        .route("/api/v1/actors/:handle/disable", post(http_disable_actor))
+        .route(
+            "/api/v1/workspaces/:workspace/issues/:issue_key/external",
+            post(http_set_workspace_external),
+        )
+        .route(
+            "/api/v1/workspaces/:workspace/issues/:issue_key/comments",
+            get(http_list_workspace_comments).post(http_add_workspace_comment),
+        )
+        .route(
+            "/api/v1/workspaces/:workspace/comments/:comment_id",
+            patch(http_update_workspace_comment),
+        )
+        .route(
+            "/api/v1/workspaces/:workspace/comments/:comment_id/archive",
+            post(http_archive_workspace_comment),
+        )
+        .route(
+            "/api/v1/workspaces/:workspace/labels",
+            get(http_list_workspace_labels).post(http_create_workspace_label),
+        )
+        .route(
+            "/api/v1/workspaces/:workspace/issues/:issue_key/labels",
+            post(http_add_workspace_label),
+        )
+        .route(
+            "/api/v1/workspaces/:workspace/issues/:issue_key/labels/:label_name",
+            delete(http_remove_workspace_label),
+        )
+        .route(
+            "/api/v1/workspaces/:workspace/issues/:issue_key/links",
+            get(http_list_workspace_links).post(http_link_workspace_issue),
+        )
+        .route(
+            "/api/v1/workspaces/:workspace/actors/:handle",
+            get(http_get_workspace_actor),
+        )
+        .route(
+            "/api/v1/workspaces/:workspace/actors/:handle/disable",
+            post(http_disable_workspace_actor),
+        )
         .route(
             "/api/v1/tokens",
             get(http_list_tokens).post(http_create_token),
         )
         .route("/api/v1/tokens/:token_id/revoke", post(http_revoke_token))
-        .route("/api/v1/events", get(http_list_events))
         .route(
-            "/api/v1/issues/:issue_key/events",
-            get(http_list_issue_events),
+            "/api/v1/workspaces/:workspace/events",
+            get(http_list_workspace_events),
+        )
+        .route(
+            "/api/v1/workspaces/:workspace/issues/:issue_key/events",
+            get(http_list_workspace_issue_events),
         )
         .route("/api/v1/config", get(http_get_config))
         .route("/api/v1/config/validate", post(http_validate_config))
@@ -109,97 +140,62 @@ async fn openapi() -> Json<Value> {
     Json(openapi_doc())
 }
 
-async fn http_mcp_get() -> impl IntoResponse {
-    (
-        StatusCode::METHOD_NOT_ALLOWED,
-        Json(json!({
-            "error": {
-                "code": "method_not_allowed",
-                "message": "MCP SSE streams are not supported; use POST /mcp",
-                "details": {}
-            }
-        })),
-    )
-}
-
-async fn http_mcp_post(
+async fn http_auth_me(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(input): Json<Value>,
-) -> impl IntoResponse {
-    if let Err(err) = validate_mcp_origin(&state, &headers) {
-        return err.into_response();
-    }
-    let ctx = match require_auth_any(&state, &headers).await {
-        Ok(ctx) => ctx,
-        Err(err) => return err.into_response(),
-    };
-    Json(handle_mcp_request(&state, &ctx, input).await).into_response()
+) -> HttpResult<CurrentIdentityView> {
+    let ctx = require_auth_any(&state, &headers).await?;
+    Ok(Json(current_identity_view(&state, &ctx).await?))
 }
 
-fn validate_mcp_origin(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> std::result::Result<(), IssueTrackerError> {
-    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
-        return Ok(());
-    };
-    let url = url::Url::parse(origin).map_err(|_| IssueTrackerError::Forbidden {
-        required: "valid Origin header".to_string(),
-    })?;
-    let Some(host) = url.host_str() else {
-        return Err(IssueTrackerError::Forbidden {
-            required: "valid Origin host".to_string(),
-        });
-    };
-    if matches!(host, "localhost" | "127.0.0.1" | "::1") {
-        return Ok(());
-    }
-    if let Some(request_host) = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|host| host.split(':').next())
-    {
-        if host == request_host {
-            return Ok(());
-        }
-    }
-    if let Some(addr) = state.bind_addr {
-        if host == addr.ip().to_string() {
-            return Ok(());
-        }
-    }
-    Err(IssueTrackerError::Forbidden {
-        required: "trusted MCP Origin".to_string(),
-    })
-}
-
-async fn http_workspace(
+async fn http_list_workspaces(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-) -> HttpResult<Value> {
+) -> HttpResult<Page<WorkspaceView>> {
     let _ctx = require_auth(&state, &headers, "project:read").await?;
-    let row = sqlx::query("SELECT w.workspace_id, w.name, p.key default_project FROM workspaces w LEFT JOIN projects p ON p.project_id = w.default_project_id LIMIT 1")
-        .fetch_one(&state.pool).await?;
-    Ok(Json(json!({
-        "id": row.try_get::<String, _>("workspace_id")?,
-        "name": row.try_get::<String, _>("name")?,
-        "default_project": row.try_get::<Option<String>, _>("default_project")?,
-    })))
+    Ok(Json(Page {
+        items: list_workspaces(&state.pool).await?,
+        next_cursor: None,
+    }))
 }
 
-async fn http_list_projects(
+async fn http_create_workspace(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Json(input): Json<WorkspaceCreateArgs>,
+) -> HttpResult<WorkspaceView> {
+    let ctx = require_auth(&state, &headers, "project:manage").await?;
+    authorize(&state.pool, &ctx, Action::ProjectManage, None, None)
+        .await
+        .map_err(anyhow_from_tracker)?;
+    Ok(Json(create_workspace(&state, &input, Some(&ctx)).await?))
+}
+
+async fn http_get_workspace(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(workspace): AxumPath<String>,
+) -> HttpResult<WorkspaceView> {
+    let _ctx = require_auth_in_workspace(&state, &headers, "project:read", &workspace).await?;
+    Ok(Json(get_workspace_view(&state.pool, &workspace).await?))
+}
+
+async fn http_list_workspace_projects(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(workspace): AxumPath<String>,
     Query(query): Query<ListQuery>,
 ) -> HttpResult<Page<ProjectView>> {
-    let _ctx = require_auth(&state, &headers, "project:read").await?;
+    let ctx = require_auth_in_workspace(&state, &headers, "project:read", &workspace).await?;
     let (limit, offset) = page_params(&query)?;
-    let rows = sqlx::query("SELECT * FROM projects ORDER BY key ASC LIMIT ?1 OFFSET ?2")
-        .bind(limit + 1)
-        .bind(offset)
-        .fetch_all(&state.pool)
-        .await?;
+    let rows = sqlx::query(
+        "SELECT * FROM projects WHERE workspace_id = ?1 ORDER BY key ASC LIMIT ?2 OFFSET ?3",
+    )
+    .bind(&ctx.workspace_id)
+    .bind(limit + 1)
+    .bind(offset)
+    .fetch_all(&state.pool)
+    .await?;
     let (rows, next_cursor) = trim_page(rows, limit, offset);
     let items = rows
         .into_iter()
@@ -208,181 +204,189 @@ async fn http_list_projects(
     Ok(Json(Page { items, next_cursor }))
 }
 
-async fn http_create_project(
+async fn http_create_workspace_project(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    AxumPath(workspace): AxumPath<String>,
     Json(input): Json<CreateProjectInput>,
 ) -> HttpResult<ProjectView> {
-    let ctx = require_auth(&state, &headers, "project:manage").await?;
-    let project = create_project(&state, &ctx, input).await?;
-    Ok(Json(project))
+    let ctx = require_auth_in_workspace(&state, &headers, "project:manage", &workspace).await?;
+    Ok(Json(create_project(&state, &ctx, input).await?))
 }
 
-async fn http_get_project(
+async fn http_get_workspace_project(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(project_key): AxumPath<String>,
+    AxumPath((workspace, project_key)): AxumPath<(String, String)>,
 ) -> HttpResult<ProjectView> {
-    let _ctx = require_auth(&state, &headers, "project:read").await?;
-    Ok(Json(get_project_view(&state.pool, &project_key).await?))
+    let ctx = require_auth_in_workspace(&state, &headers, "project:read", &workspace).await?;
+    Ok(Json(
+        get_project_view(&state.pool, &ctx.workspace_id, &project_key).await?,
+    ))
 }
 
-async fn http_update_project(
+async fn http_update_workspace_project(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(project_key): AxumPath<String>,
+    AxumPath((workspace, project_key)): AxumPath<(String, String)>,
     Json(input): Json<UpdateProjectInput>,
 ) -> HttpResult<ProjectView> {
-    let ctx = require_auth(&state, &headers, "project:manage").await?;
-    let project = update_project(&state, &ctx, &project_key, input).await?;
-    Ok(Json(project))
+    let ctx = require_auth_in_workspace(&state, &headers, "project:manage", &workspace).await?;
+    Ok(Json(
+        update_project(&state, &ctx, &project_key, input).await?,
+    ))
 }
 
-async fn http_archive_project(
+async fn http_archive_workspace_project(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(project_key): AxumPath<String>,
+    AxumPath((workspace, project_key)): AxumPath<(String, String)>,
 ) -> HttpResult<ProjectView> {
-    let ctx = require_auth(&state, &headers, "project:manage").await?;
-    let project = update_project(
-        &state,
-        &ctx,
-        &project_key,
-        UpdateProjectInput {
-            name: None,
-            status: Some("archived".to_string()),
-            metadata: None,
-        },
-    )
-    .await?;
-    Ok(Json(project))
+    let ctx = require_auth_in_workspace(&state, &headers, "project:manage", &workspace).await?;
+    Ok(Json(
+        update_project(
+            &state,
+            &ctx,
+            &project_key,
+            UpdateProjectInput {
+                name: None,
+                status: Some("archived".to_string()),
+                metadata: None,
+            },
+        )
+        .await?,
+    ))
 }
 
-async fn http_list_issues(
+async fn http_list_workspace_issues(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    AxumPath(workspace): AxumPath<String>,
     Query(query): Query<ListQuery>,
 ) -> HttpResult<Page<IssueView>> {
-    let ctx = require_auth(&state, &headers, "issue:read").await?;
+    let ctx = require_auth_in_workspace(&state, &headers, "issue:read", &workspace).await?;
     Ok(Json(list_issues(&state, &ctx, &query).await?))
 }
 
-async fn http_create_issue(
+async fn http_create_workspace_issue(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    AxumPath(workspace): AxumPath<String>,
     Json(input): Json<CreateIssueInput>,
 ) -> HttpResult<IssueView> {
-    let ctx = require_auth(&state, &headers, "issue:create").await?;
+    let ctx = require_auth_in_workspace(&state, &headers, "issue:create", &workspace).await?;
     Ok(Json(create_issue(&state, &ctx, input).await?))
 }
 
-async fn http_get_issue(
+async fn http_get_workspace_issue(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(issue_key): AxumPath<String>,
+    AxumPath((_workspace, issue_key)): AxumPath<(String, String)>,
 ) -> HttpResult<IssueView> {
-    let ctx = require_auth(&state, &headers, "issue:read").await?;
+    let ctx = require_auth_in_workspace(&state, &headers, "issue:read", &_workspace).await?;
     Ok(Json(get_issue_view(&state.pool, &issue_key, &ctx).await?))
 }
 
-async fn http_update_issue(
+async fn http_update_workspace_issue(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(issue_key): AxumPath<String>,
+    AxumPath((workspace, issue_key)): AxumPath<(String, String)>,
     Json(input): Json<UpdateIssueInput>,
 ) -> HttpResult<IssueView> {
-    let ctx = require_auth(&state, &headers, "issue:update").await?;
+    let ctx = require_auth_in_workspace(&state, &headers, "issue:update", &workspace).await?;
     Ok(Json(update_issue(&state, &ctx, &issue_key, input).await?))
 }
 
-async fn http_change_status(
+async fn http_assign_workspace_issue(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(issue_key): AxumPath<String>,
-    Json(input): Json<StatusInput>,
-) -> HttpResult<IssueView> {
-    let ctx = require_auth(&state, &headers, "issue:status").await?;
-    Ok(Json(change_status(&state, &ctx, &issue_key, input).await?))
-}
-
-async fn http_assign_issue(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(issue_key): AxumPath<String>,
+    AxumPath((workspace, issue_key)): AxumPath<(String, String)>,
     Json(input): Json<AssignInput>,
 ) -> HttpResult<IssueView> {
-    let ctx = require_auth(&state, &headers, "issue:assign").await?;
+    let ctx = require_auth_in_workspace(&state, &headers, "issue:assign", &workspace).await?;
     Ok(Json(assign_issue(&state, &ctx, &issue_key, input).await?))
 }
 
-async fn http_archive_issue(
+async fn http_change_workspace_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(issue_key): AxumPath<String>,
+    AxumPath((workspace, issue_key)): AxumPath<(String, String)>,
+    Json(input): Json<StatusInput>,
 ) -> HttpResult<IssueView> {
-    let ctx = require_auth(&state, &headers, "issue:archive").await?;
+    let ctx = require_auth_in_workspace(&state, &headers, "issue:status", &workspace).await?;
+    Ok(Json(change_status(&state, &ctx, &issue_key, input).await?))
+}
+
+async fn http_archive_workspace_issue(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((workspace, issue_key)): AxumPath<(String, String)>,
+) -> HttpResult<IssueView> {
+    let ctx = require_auth_in_workspace(&state, &headers, "issue:archive", &workspace).await?;
     Ok(Json(archive_issue(&state, &ctx, &issue_key).await?))
 }
 
-async fn http_set_external(
+async fn http_set_workspace_external(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(issue_key): AxumPath<String>,
+    AxumPath((workspace, issue_key)): AxumPath<(String, String)>,
     Json(input): Json<ExternalInput>,
 ) -> HttpResult<IssueView> {
-    let ctx = require_auth(&state, &headers, "external:write").await?;
+    let ctx = require_auth_in_workspace(&state, &headers, "external:write", &workspace).await?;
     Ok(Json(
         set_external_refs(&state, &ctx, &issue_key, input.external).await?,
     ))
 }
 
-async fn http_list_comments(
+async fn http_list_workspace_comments(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(issue_key): AxumPath<String>,
+    AxumPath((workspace, issue_key)): AxumPath<(String, String)>,
     Query(query): Query<ListQuery>,
 ) -> HttpResult<Page<CommentView>> {
-    let ctx = require_auth(&state, &headers, "issue:read").await?;
+    let ctx = require_auth_in_workspace(&state, &headers, "issue:read", &workspace).await?;
     Ok(Json(list_comments(&state, &ctx, &issue_key, &query).await?))
 }
 
-async fn http_add_comment(
+async fn http_add_workspace_comment(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(issue_key): AxumPath<String>,
+    AxumPath((workspace, issue_key)): AxumPath<(String, String)>,
     Json(input): Json<CommentInput>,
 ) -> HttpResult<CommentView> {
-    let ctx = require_auth(&state, &headers, "issue:comment").await?;
+    let ctx = require_auth_in_workspace(&state, &headers, "issue:comment", &workspace).await?;
     Ok(Json(add_comment(&state, &ctx, &issue_key, input).await?))
 }
 
-async fn http_update_comment(
+async fn http_update_workspace_comment(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(comment_id): AxumPath<String>,
+    AxumPath((workspace, comment_id)): AxumPath<(String, String)>,
     Json(input): Json<UpdateCommentInput>,
 ) -> HttpResult<CommentView> {
-    let ctx = require_auth(&state, &headers, "issue:comment").await?;
+    let ctx = require_auth_in_workspace(&state, &headers, "issue:comment", &workspace).await?;
     Ok(Json(
         update_comment(&state, &ctx, &comment_id, input).await?,
     ))
 }
 
-async fn http_archive_comment(
+async fn http_archive_workspace_comment(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(comment_id): AxumPath<String>,
+    AxumPath((workspace, comment_id)): AxumPath<(String, String)>,
 ) -> HttpResult<CommentView> {
-    let ctx = require_auth(&state, &headers, "issue:comment").await?;
+    let ctx = require_auth_in_workspace(&state, &headers, "issue:comment", &workspace).await?;
     Ok(Json(archive_comment(&state, &ctx, &comment_id).await?))
 }
 
-async fn http_list_labels(
+async fn http_list_workspace_labels(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    AxumPath(workspace): AxumPath<String>,
 ) -> HttpResult<Page<LabelView>> {
-    let _ctx = require_auth(&state, &headers, "label:read").await?;
-    let rows = sqlx::query("SELECT * FROM labels ORDER BY name ASC")
+    let ctx = require_auth_in_workspace(&state, &headers, "label:read", &workspace).await?;
+    let rows = sqlx::query("SELECT * FROM labels WHERE workspace_id = ?1 ORDER BY name ASC")
+        .bind(&ctx.workspace_id)
         .fetch_all(&state.pool)
         .await?;
     let items = rows
@@ -395,93 +399,124 @@ async fn http_list_labels(
     }))
 }
 
-async fn http_create_label(
+async fn http_create_workspace_label(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    AxumPath(workspace): AxumPath<String>,
     Json(input): Json<LabelInput>,
 ) -> HttpResult<LabelView> {
-    let ctx = require_auth(&state, &headers, "label:manage").await?;
+    let ctx = require_auth_in_workspace(&state, &headers, "label:manage", &workspace).await?;
     Ok(Json(create_label(&state, &ctx, input).await?))
 }
 
-async fn http_add_label(
+async fn http_add_workspace_label(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(issue_key): AxumPath<String>,
+    AxumPath((workspace, issue_key)): AxumPath<(String, String)>,
     Json(input): Json<IssueLabelInput>,
 ) -> HttpResult<IssueView> {
-    let ctx = require_auth(&state, &headers, "issue:update").await?;
+    let ctx = require_auth_in_workspace(&state, &headers, "issue:update", &workspace).await?;
     Ok(Json(
         add_label_to_issue(&state, &ctx, &issue_key, &input.label).await?,
     ))
 }
 
-async fn http_remove_label(
+async fn http_remove_workspace_label(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath((issue_key, label_name)): AxumPath<(String, String)>,
+    AxumPath((workspace, issue_key, label_name)): AxumPath<(String, String, String)>,
 ) -> HttpResult<IssueView> {
-    let ctx = require_auth(&state, &headers, "issue:update").await?;
+    let ctx = require_auth_in_workspace(&state, &headers, "issue:update", &workspace).await?;
     Ok(Json(
         remove_label_from_issue(&state, &ctx, &issue_key, &label_name).await?,
     ))
 }
 
-async fn http_list_links(
+async fn http_list_workspace_links(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(issue_key): AxumPath<String>,
+    AxumPath((workspace, issue_key)): AxumPath<(String, String)>,
 ) -> HttpResult<Vec<LinkView>> {
-    let ctx = require_auth(&state, &headers, "issue:read").await?;
+    let ctx = require_auth_in_workspace(&state, &headers, "issue:read", &workspace).await?;
     Ok(Json(list_links(&state, &ctx, &issue_key).await?))
 }
 
-async fn http_link_issue(
+async fn http_link_workspace_issue(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(issue_key): AxumPath<String>,
+    AxumPath((workspace, issue_key)): AxumPath<(String, String)>,
     Json(input): Json<LinkInput>,
 ) -> HttpResult<LinkView> {
-    let ctx = require_auth(&state, &headers, "issue:link").await?;
+    let ctx = require_auth_in_workspace(&state, &headers, "issue:link", &workspace).await?;
     Ok(Json(link_issue(&state, &ctx, &issue_key, input).await?))
 }
 
-async fn http_list_actors(
+async fn http_list_workspace_users(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-) -> HttpResult<Page<ActorView>> {
-    let _ctx = require_auth(&state, &headers, "actor:read").await?;
+    AxumPath(workspace): AxumPath<String>,
+) -> HttpResult<Page<UserView>> {
+    let ctx = require_auth_in_workspace(&state, &headers, "actor:read", &workspace).await?;
     Ok(Json(Page {
-        items: list_actors(&state).await?,
+        items: list_users(&state.pool, &ctx.workspace_id).await?,
         next_cursor: None,
     }))
 }
 
-async fn http_create_actor(
+async fn http_create_workspace_user(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(input): Json<ActorCreateArgs>,
+    AxumPath(workspace): AxumPath<String>,
+    Json(mut input): Json<UserCreateArgs>,
+) -> HttpResult<UserView> {
+    let ctx = require_auth_in_workspace(&state, &headers, "actor:manage", &workspace).await?;
+    input.target_workspace = Some(workspace);
+    Ok(Json(create_user(&state, &input, Some(&ctx)).await?))
+}
+
+async fn http_list_workspace_actors(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(workspace): AxumPath<String>,
+) -> HttpResult<Page<ActorView>> {
+    let ctx = require_auth_in_workspace(&state, &headers, "actor:read", &workspace).await?;
+    Ok(Json(Page {
+        items: list_actors(&state, &ctx.workspace_id).await?,
+        next_cursor: None,
+    }))
+}
+
+async fn http_create_workspace_actor(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(workspace): AxumPath<String>,
+    Json(mut input): Json<ActorCreateArgs>,
 ) -> HttpResult<ActorView> {
-    let ctx = require_auth(&state, &headers, "actor:manage").await?;
+    let ctx = require_auth_in_workspace(&state, &headers, "actor:manage", &workspace).await?;
+    input.target_workspace = Some(workspace);
     Ok(Json(create_actor(&state, &input, Some(&ctx)).await?))
 }
 
-async fn http_get_actor(
+async fn http_get_workspace_actor(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(handle): AxumPath<String>,
+    AxumPath((workspace, handle)): AxumPath<(String, String)>,
 ) -> HttpResult<ActorView> {
-    let _ctx = require_auth(&state, &headers, "actor:read").await?;
-    Ok(Json(get_actor_view(&state.pool, &handle).await?))
+    let ctx = require_auth_in_workspace(&state, &headers, "actor:read", &workspace).await?;
+    Ok(Json(
+        get_actor_view_in_workspace(&state.pool, &ctx.workspace_id, &handle).await?,
+    ))
 }
 
-async fn http_disable_actor(
+async fn http_disable_workspace_actor(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(handle): AxumPath<String>,
+    AxumPath((workspace, handle)): AxumPath<(String, String)>,
 ) -> HttpResult<ActorView> {
-    let _ctx = require_auth(&state, &headers, "actor:manage").await?;
-    Ok(Json(disable_actor(&state, &handle).await?))
+    let ctx = require_auth_in_workspace(&state, &headers, "actor:manage", &workspace).await?;
+    Ok(Json(
+        disable_actor_in_workspace(&state, &ctx.workspace_id, &handle).await?,
+    ))
 }
 
 async fn http_list_tokens(
@@ -513,26 +548,27 @@ async fn http_revoke_token(
     Ok(Json(revoke_token(&state, &token_id, Some(&ctx)).await?))
 }
 
-async fn http_list_events(
+async fn http_list_workspace_events(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    AxumPath(workspace): AxumPath<String>,
     Query(query): Query<ListQuery>,
 ) -> HttpResult<Page<EventView>> {
-    let ctx = require_auth(&state, &headers, "event:read").await?;
+    let ctx = require_auth_in_workspace(&state, &headers, "event:read", &workspace).await?;
     authorize(&state.pool, &ctx, Action::EventRead, None, None)
         .await
         .map_err(anyhow_from_tracker)?;
     Ok(Json(list_events(&state.pool, &ctx, None, &query).await?))
 }
 
-async fn http_list_issue_events(
+async fn http_list_workspace_issue_events(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(issue_key): AxumPath<String>,
+    AxumPath((workspace, issue_key)): AxumPath<(String, String)>,
     Query(query): Query<ListQuery>,
 ) -> HttpResult<Page<EventView>> {
-    let ctx = require_auth(&state, &headers, "event:read").await?;
-    let issue = issue_lookup(&state.pool, &issue_key).await?;
+    let ctx = require_auth_in_workspace(&state, &headers, "event:read", &workspace).await?;
+    let issue = issue_lookup(&state.pool, &ctx.workspace_id, &issue_key).await?;
     ensure_project_allowed(&ctx, &issue.project_key)?;
     Ok(Json(
         list_events(&state.pool, &ctx, Some(&issue.issue_id), &query).await?,
