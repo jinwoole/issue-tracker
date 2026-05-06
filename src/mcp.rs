@@ -243,7 +243,7 @@ struct McpToolSpec {
     description: &'static str,
     scope: &'static str,
     action: Action,
-    schema: fn() -> Value,
+    schema: fn(&AppState) -> Value,
 }
 
 fn mcp_tool_specs() -> Vec<McpToolSpec> {
@@ -304,7 +304,7 @@ async fn mcp_tools(state: &AppState, ctx: &AuthContext) -> Vec<Tool> {
     let mut tools = vec![mcp_me_tool()];
     for spec in mcp_tool_specs() {
         if mcp_action_allowed(state, ctx, spec.action).await {
-            tools.push(mcp_tool(spec));
+            tools.push(mcp_tool(state, spec));
         }
     }
     tools
@@ -330,15 +330,19 @@ fn mcp_me_tool() -> Tool {
     .with_meta(meta)
 }
 
-fn mcp_tool(spec: McpToolSpec) -> Tool {
+fn mcp_tool(state: &AppState, spec: McpToolSpec) -> Tool {
     let mut meta = Meta::new();
     meta.0.insert(
         "requiredScope".to_string(),
         Value::String(spec.scope.to_string()),
     );
-    Tool::new(spec.name, spec.description, schema_object((spec.schema)()))
-        .with_annotations(tool_annotations(spec.action))
-        .with_meta(meta)
+    Tool::new(
+        spec.name,
+        spec.description,
+        schema_object((spec.schema)(state)),
+    )
+    .with_annotations(tool_annotations(spec.action))
+    .with_meta(meta)
 }
 
 fn tool_annotations(action: Action) -> ToolAnnotations {
@@ -532,106 +536,224 @@ fn mcp_schema_empty() -> Value {
     })
 }
 
-fn mcp_schema_issue_search() -> Value {
+fn project_schema(state: &AppState, description: impl Into<String>) -> Value {
+    let mut schema = json!({
+        "type": "string",
+        "description": description.into(),
+        "default": state.config.defaults.project,
+    });
+    schema["examples"] = json!([state.config.defaults.project]);
+    schema
+}
+
+fn status_schema(state: &AppState, description: impl Into<String>) -> Value {
+    string_enum_schema(
+        state.config.statuses.keys().cloned().collect(),
+        description.into(),
+    )
+}
+
+fn priority_schema(state: &AppState, nullable: bool, description: impl Into<String>) -> Value {
+    let details = state
+        .config
+        .priorities
+        .iter()
+        .map(|(key, priority)| format!("{key} = {}", priority.label))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let description = if details.is_empty() {
+        description.into()
+    } else {
+        format!("{} Available values: {details}.", description.into())
+    };
+    if nullable {
+        nullable_string_enum_schema(
+            state.config.priorities.keys().cloned().collect(),
+            description,
+        )
+    } else {
+        string_enum_schema(
+            state.config.priorities.keys().cloned().collect(),
+            description,
+        )
+    }
+}
+
+fn label_schema(state: &AppState) -> Value {
+    let examples = state
+        .config
+        .labels
+        .iter()
+        .map(|(key, label)| label.name.clone().unwrap_or_else(|| key.clone()))
+        .collect::<Vec<_>>();
+    let mut schema = json!({
+        "type": "string",
+        "description": "Label name. Must be lowercase kebab-case.",
+        "pattern": "^[a-z0-9-]+$",
+        "maxLength": 64
+    });
+    if !examples.is_empty() {
+        schema["examples"] = json!(examples);
+    }
+    schema
+}
+
+fn sort_schema() -> Value {
+    string_enum_schema(
+        [
+            "created_desc",
+            "created_asc",
+            "updated_desc",
+            "updated_asc",
+            "priority_asc",
+            "priority_desc",
+            "key_asc",
+            "key_desc",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
+        "Issue sort order. Defaults to updated_desc.",
+    )
+}
+
+fn string_enum_schema(values: Vec<String>, description: impl Into<String>) -> Value {
+    let mut schema = json!({
+        "type": "string",
+        "description": description.into(),
+    });
+    if !values.is_empty() {
+        schema["enum"] = json!(values);
+    }
+    schema
+}
+
+fn nullable_string_enum_schema(values: Vec<String>, description: String) -> Value {
+    let mut enum_values = values.into_iter().map(Value::String).collect::<Vec<_>>();
+    enum_values.push(Value::Null);
+    json!({
+        "type": ["string", "null"],
+        "enum": enum_values,
+        "description": description,
+    })
+}
+
+fn mcp_schema_issue_search(state: &AppState) -> Value {
     json!({
         "type": "object",
         "properties": {
-            "project": {"type": "string"},
-            "q": {"type": "string"},
-            "status": {"type": "array", "items": {"type": "string"}},
-            "labels": {"type": "array", "items": {"type": "string"}},
-            "assignee": {"type": "string"},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+            "project": project_schema(state, "Project key to search within. Omit to search every allowed project."),
+            "q": {"type": "string", "description": "Full-text search query for issue title and body."},
+            "status": {
+                "type": "array",
+                "description": "Statuses to include. Use configured status keys, not display labels.",
+                "items": status_schema(state, "Configured status key.")
+            },
+            "labels": {
+                "type": "array",
+                "description": "Issue labels to require. Labels must be lowercase kebab-case, for example needs-triage.",
+                "items": label_schema(state)
+            },
+            "assignee": {"type": "string", "description": "Assignee user handle."},
+            "priority": priority_schema(state, false, "Priority key to filter by. Use configured keys, not labels such as Low."),
+            "archived": {"type": "boolean", "description": "When true, include archived issues. Defaults to false."},
+            "sort": sort_schema(),
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum number of issues to return."}
         },
         "additionalProperties": false
     })
 }
 
-fn mcp_schema_issue_get() -> Value {
+fn mcp_schema_issue_get(_state: &AppState) -> Value {
     json!({
         "type": "object",
         "required": ["key"],
         "properties": {
-            "key": {"type": "string"},
-            "include_comments": {"type": "boolean"},
-            "include_events": {"type": "boolean"}
+            "key": {"type": "string", "description": "Issue key, for example CORE-1."},
+            "include_comments": {"type": "boolean", "description": "Include issue comments in the response."},
+            "include_events": {"type": "boolean", "description": "Include issue event history in the response."}
         },
         "additionalProperties": false
     })
 }
 
-fn mcp_schema_issue_create() -> Value {
+fn mcp_schema_issue_create(state: &AppState) -> Value {
     json!({
         "type": "object",
         "required": ["title"],
         "properties": {
-            "project": {"type": "string"},
-            "title": {"type": "string"},
-            "body": {"type": "string"},
-            "priority": {"type": "string"},
-            "labels": {"type": "array", "items": {"type": "string"}},
-            "assignee": {"type": "string"},
-            "metadata": {"type": "object"},
-            "external": {"type": "object"}
+            "project": project_schema(state, &format!("Project key. Defaults to {} when omitted.", state.config.defaults.project)),
+            "title": {"type": "string", "description": "Required issue title. Must not be blank."},
+            "body": {"type": "string", "description": "Issue body in plain text or Markdown. Maximum size is 1 MiB."},
+            "priority": priority_schema(state, true, "Optional priority key. Use configured keys, not labels such as Low. Omit or pass null for no priority."),
+            "labels": {
+                "type": "array",
+                "description": "Labels to attach. Each label must be lowercase kebab-case, for example needs-triage.",
+                "items": label_schema(state),
+                "maxItems": 50
+            },
+            "assignee": {"type": ["string", "null"], "description": "Active user handle to assign, or null/omit for unassigned."},
+            "metadata": {"type": "object", "description": "Arbitrary JSON metadata stored with the issue."},
+            "external": {"type": "object", "description": "External correlation data such as run_id, trace_id, pr_number, pr_url, or url."}
         },
         "additionalProperties": false
     })
 }
 
-fn mcp_schema_issue_update() -> Value {
+fn mcp_schema_issue_update(state: &AppState) -> Value {
     json!({
         "type": "object",
         "required": ["key"],
         "properties": {
-            "key": {"type": "string"},
-            "title": {"type": "string"},
-            "body": {"type": "string"},
-            "priority": {"type": ["string", "null"]},
-            "assignee": {"type": ["string", "null"]},
-            "metadata": {"type": "object"}
+            "key": {"type": "string", "description": "Issue key, for example CORE-1."},
+            "title": {"type": "string", "description": "Replacement title. Omit to leave unchanged."},
+            "body": {"type": "string", "description": "Replacement body. Omit to leave unchanged."},
+            "priority": priority_schema(state, true, "Replacement priority key. Use configured keys, not labels such as Low. Pass null to clear priority."),
+            "assignee": {"type": ["string", "null"], "description": "Replacement assignee user handle. Pass null to clear assignee."},
+            "metadata": {"type": "object", "description": "Replacement metadata object. Omit to leave unchanged."}
         },
         "additionalProperties": false
     })
 }
 
-fn mcp_schema_issue_status() -> Value {
+fn mcp_schema_issue_status(state: &AppState) -> Value {
     json!({
         "type": "object",
         "required": ["key", "status"],
         "properties": {
-            "key": {"type": "string"},
-            "status": {"type": "string"},
-            "reason": {"type": "string"}
+            "key": {"type": "string", "description": "Issue key, for example CORE-1."},
+            "status": status_schema(state, "Target status key. Use configured status keys, not display labels."),
+            "reason": {"type": "string", "description": "Optional reason to include in the status change event."}
         },
         "additionalProperties": false
     })
 }
 
-fn mcp_schema_issue_comment() -> Value {
+fn mcp_schema_issue_comment(_state: &AppState) -> Value {
     json!({
         "type": "object",
         "required": ["key", "body"],
         "properties": {
-            "key": {"type": "string"},
-            "body": {"type": "string"},
-            "metadata": {"type": "object"},
-            "external": {"type": "object"}
+            "key": {"type": "string", "description": "Issue key, for example CORE-1."},
+            "body": {"type": "string", "description": "Comment body. Must not be blank."},
+            "metadata": {"type": "object", "description": "Arbitrary JSON metadata stored with the comment."},
+            "external": {"type": "object", "description": "External correlation data for the comment."}
         },
         "additionalProperties": false
     })
 }
 
-fn mcp_schema_issue_external() -> Value {
+fn mcp_schema_issue_external(_state: &AppState) -> Value {
     json!({
         "type": "object",
         "required": ["key"],
         "properties": {
-            "key": {"type": "string"},
-            "run_id": {"type": "string"},
-            "trace_id": {"type": "string"},
-            "pr_number": {"type": "integer"},
-            "pr_url": {"type": "string"},
-            "url": {"type": "string"}
+            "key": {"type": "string", "description": "Issue key, for example CORE-1."},
+            "run_id": {"type": "string", "description": "External run identifier."},
+            "trace_id": {"type": "string", "description": "External trace identifier."},
+            "pr_number": {"type": "integer", "description": "Related pull request number."},
+            "pr_url": {"type": "string", "description": "Related pull request URL."},
+            "url": {"type": "string", "description": "Related external URL."}
         },
         "additionalProperties": true
     })
@@ -699,9 +821,19 @@ async fn mcp_tool_call(
                     .and_then(Value::as_str)
                     .map(str::to_string),
                 reporter: None,
-                priority: None,
+                priority: args
+                    .get("priority")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 archived: Some(false),
-                sort: None,
+                sort: args.get("sort").and_then(Value::as_str).map(str::to_string),
+            };
+            let query = ListQuery {
+                archived: args
+                    .get("archived")
+                    .and_then(Value::as_bool)
+                    .or(query.archived),
+                ..query
             };
             let page = list_issues(state, ctx, &query).await?;
             Ok(mcp_tool_result(&page)?)

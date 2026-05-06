@@ -50,15 +50,24 @@ type HmacSha256 = Hmac<Sha256>;
 #[command(
     name = "issue-tracker",
     version,
-    about = "A tiny issue engine for agents, automation, and humans."
+    about = "A tiny issue engine for agents, automation, and humans.",
+    long_about = "Issue Tracker is a headless issue engine packaged as one binary. Use it to initialize a local workspace, run the HTTP API and MCP server, manage actors and users, issue scoped tokens, inspect database state, and import or export issue data.",
+    after_help = "Examples:
+  issue-tracker init --name personal --project CORE
+  issue-tracker serve --addr 127.0.0.1:8787
+  issue-tracker actor create --workspace personal --kind service --handle ci-bot --name \"CI Bot\"
+  issue-tracker token create --workspace personal --actor ci-bot --scope issue:read --scope issue:create
+
+Run `issue-tracker <COMMAND> --help` for command-specific options."
 )]
 struct Cli {
-    #[arg(long, env = "ISSUE_TRACKER_WORKSPACE")]
-    workspace: Option<PathBuf>,
+    /// State directory that contains config, secret, and SQLite database files.
+    #[arg(long, env = "ISSUE_TRACKER_STATE_DIR")]
+    state_dir: Option<PathBuf>,
+    /// SQLite database path. Defaults to the current workspace database.
     #[arg(long, global = true, env = "ISSUE_TRACKER_DATABASE_URL")]
     db: Option<PathBuf>,
-    #[arg(long, global = true, env = "ISSUE_TRACKER_TOKEN")]
-    token: Option<String>,
+    /// Print machine-readable JSON instead of human-oriented text.
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -67,37 +76,54 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(
+        about = "Initialize a workspace on disk",
+        long_about = "Create the `.issue-tracker` workspace directory, write the default configuration, initialize the SQLite database, create the first workspace/project, and provision the local system actor."
+    )]
     Init(InitArgs),
+    #[command(
+        about = "Run the HTTP API and MCP server",
+        long_about = "Start the single HTTP server. The same listener serves the REST API under `/api/v1/...` and the Streamable HTTP MCP endpoint at `POST /mcp`."
+    )]
     Serve(ServeArgs),
+    #[command(about = "Manage workspaces")]
     Workspace {
         #[command(subcommand)]
         command: WorkspaceCommand,
     },
+    #[command(about = "Manage human users")]
     User {
         #[command(subcommand)]
         command: UserCommand,
     },
+    #[command(about = "Validate, apply, or export workspace configuration")]
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    #[command(about = "Manage actors that perform tracked mutations")]
     Actor {
         #[command(subcommand)]
         command: ActorCommand,
     },
+    #[command(about = "Create, list, or revoke scoped access tokens")]
     Token {
         #[command(subcommand)]
         command: TokenCommand,
     },
+    #[command(about = "Inspect or migrate the SQLite database")]
     Db {
         #[command(subcommand)]
         command: DbCommand,
     },
+    #[command(about = "Check database connectivity")]
     Health,
+    #[command(about = "Preview or run issue data imports")]
     Import {
         #[command(subcommand)]
         command: ImportCommand,
     },
+    #[command(about = "Export issue data")]
     Export {
         #[command(subcommand)]
         command: ExportCommand,
@@ -106,153 +132,256 @@ enum Command {
 
 #[derive(Args)]
 struct InitArgs {
+    /// Initial workspace name.
     #[arg(long, default_value = "default-workspace")]
     name: String,
+    /// Initial project key to create in the workspace.
     #[arg(long, default_value = "CORE")]
     project: String,
 }
 
 #[derive(Args)]
 struct ServeArgs {
+    /// Address and port for the HTTP API and MCP server.
     #[arg(long, default_value = "127.0.0.1:8787")]
     addr: SocketAddr,
+    /// Require bearer-token authentication for all server requests.
     #[arg(long, default_value_t = false)]
     require_token: bool,
 }
 
 #[derive(Subcommand)]
 enum ConfigCommand {
+    #[command(about = "Validate the workspace configuration file")]
     Validate,
+    #[command(about = "Apply configuration-defined workspace resources")]
     Apply {
+        /// Workspace name or id where configuration should be applied.
+        #[arg(long = "workspace", required = true)]
+        target_workspace: Option<String>,
+        /// Show the planned configuration changes without writing them.
         #[arg(long)]
         dry_run: bool,
     },
+    #[command(about = "Print the current workspace configuration")]
     Export,
 }
 
 #[derive(Subcommand)]
 enum ActorCommand {
+    #[command(about = "Create an actor")]
     Create(ActorCreateArgs),
-    List,
-    Show { handle: String },
-    Disable { handle: String },
+    #[command(about = "List actors in the current workspace")]
+    List {
+        /// Workspace name or id.
+        #[arg(long = "workspace", required = true)]
+        target_workspace: Option<String>,
+    },
+    #[command(about = "Show one actor by handle")]
+    Show {
+        /// Actor handle.
+        handle: String,
+        /// Workspace name or id.
+        #[arg(long = "workspace", required = true)]
+        target_workspace: Option<String>,
+    },
+    #[command(about = "Disable an actor by handle")]
+    Disable {
+        /// Actor handle.
+        handle: String,
+        /// Workspace name or id.
+        #[arg(long = "workspace", required = true)]
+        target_workspace: Option<String>,
+    },
+    #[command(about = "Set an actor role for a workspace or project")]
     SetRole(ActorRoleArgs),
 }
 
 #[derive(Args, Deserialize)]
 struct ActorCreateArgs {
+    /// Actor kind.
     #[arg(long, value_enum)]
     kind: ActorKind,
+    /// Stable actor handle used in tokens and audit events.
     #[arg(long)]
     handle: String,
+    /// Human-readable display name.
     #[arg(long = "name")]
     display_name: String,
+    /// Optional user handle to associate with this actor.
     #[arg(long)]
     user: Option<String>,
-    #[arg(long = "workspace")]
+    /// Workspace name or id where the actor should be created.
+    #[arg(long = "workspace", required = true)]
     target_workspace: Option<String>,
 }
 
 #[derive(Args, Deserialize)]
 struct ActorRoleArgs {
+    /// Actor handle.
     #[arg(long)]
     handle: String,
+    /// Role name to assign.
     #[arg(long)]
     role: String,
+    /// Optional project key or id for project-scoped membership.
     #[arg(long)]
     project: Option<String>,
-    #[arg(long = "workspace")]
+    /// Workspace name or id where the role should be assigned.
+    #[arg(long = "workspace", required = true)]
     target_workspace: Option<String>,
 }
 
 #[derive(Subcommand)]
 enum WorkspaceCommand {
+    #[command(about = "Create a workspace")]
     Create(WorkspaceCreateArgs),
+    #[command(about = "List workspaces")]
     List,
-    Show { workspace: String },
+    #[command(about = "Show one workspace by name or id")]
+    Show {
+        /// Workspace name or id.
+        workspace: String,
+    },
 }
 
 #[derive(Args, Deserialize)]
 struct WorkspaceCreateArgs {
+    /// Workspace name.
     #[arg(long)]
     name: String,
+    /// Default project key to create with the workspace.
     #[arg(long, default_value = "CORE")]
     project: String,
 }
 
 #[derive(Subcommand)]
 enum UserCommand {
+    #[command(about = "Create a user in a workspace")]
     Create(UserCreateArgs),
+    #[command(about = "List users in a workspace")]
     List {
-        #[arg(long = "workspace")]
+        /// Workspace name or id.
+        #[arg(long = "workspace", required = true)]
         target_workspace: Option<String>,
     },
+    #[command(about = "Show one user by handle")]
     Show {
+        /// User handle.
         handle: String,
-        #[arg(long = "workspace")]
+        /// Workspace name or id.
+        #[arg(long = "workspace", required = true)]
         target_workspace: Option<String>,
     },
+    #[command(about = "Disable a user by handle")]
     Disable {
+        /// User handle.
         handle: String,
-        #[arg(long = "workspace")]
+        /// Workspace name or id.
+        #[arg(long = "workspace", required = true)]
         target_workspace: Option<String>,
     },
 }
 
 #[derive(Args, Deserialize)]
 struct UserCreateArgs {
+    /// Stable user handle.
     #[arg(long)]
     handle: String,
+    /// Human-readable display name.
     #[arg(long = "name")]
     display_name: String,
-    #[arg(long = "workspace")]
+    /// Workspace name or id.
+    #[arg(long = "workspace", required = true)]
     target_workspace: Option<String>,
 }
 
 #[derive(Subcommand)]
 enum TokenCommand {
+    #[command(about = "Create a scoped token for an actor")]
     Create(TokenCreateArgs),
-    List,
-    Revoke { token_id: String },
+    #[command(about = "List token metadata")]
+    List {
+        /// Workspace name or id.
+        #[arg(long = "workspace", required = true)]
+        target_workspace: Option<String>,
+    },
+    #[command(about = "Revoke a token by id")]
+    Revoke {
+        /// Token id from `token list` or token creation output.
+        token_id: String,
+        /// Workspace name or id.
+        #[arg(long = "workspace", required = true)]
+        target_workspace: Option<String>,
+    },
 }
 
 #[derive(Args, Deserialize)]
 struct TokenCreateArgs {
+    /// Actor handle that will own the token.
     #[arg(long, required = true)]
     actor: Option<String>,
+    /// Token display name.
     #[arg(long, default_value = "default")]
     name: String,
+    /// Permission scope. Repeat this flag to add multiple scopes.
     #[arg(long = "scope")]
     scopes: Vec<String>,
+    /// Project key or id. Repeat this flag to limit the token to multiple projects.
     #[arg(long = "project")]
     projects: Vec<String>,
+    /// Expiration duration, such as `30d`, `12h`, or `3600s`.
     #[arg(long)]
     expires_in: Option<String>,
-    #[arg(long = "workspace")]
+    /// Workspace name or id.
+    #[arg(long = "workspace", required = true)]
     target_workspace: Option<String>,
 }
 
 #[derive(Subcommand)]
 enum DbCommand {
+    #[command(about = "Print database table counts")]
     Status,
+    #[command(about = "Run pending database migrations")]
     Migrate,
 }
 
 #[derive(Subcommand)]
 enum ImportCommand {
-    Preview { file: PathBuf },
-    Run { file: PathBuf },
+    #[command(about = "Validate and summarize an import file")]
+    Preview {
+        /// Path to the JSONL import file.
+        file: PathBuf,
+    },
+    #[command(about = "Import issues from a JSONL file")]
+    Run {
+        /// Path to the JSONL import file.
+        file: PathBuf,
+        /// Workspace name or id.
+        #[arg(long = "workspace", required = true)]
+        target_workspace: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
 enum ExportCommand {
+    #[command(about = "Export an issuepack JSON file")]
     Issuepack {
+        /// Output file path.
         #[arg(long)]
         output: PathBuf,
+        /// Workspace name or id.
+        #[arg(long = "workspace", required = true)]
+        target_workspace: Option<String>,
     },
+    #[command(about = "Export issues as JSON Lines")]
     Jsonl {
+        /// Output file path.
         #[arg(long)]
         output: PathBuf,
+        /// Workspace name or id.
+        #[arg(long = "workspace", required = true)]
+        target_workspace: Option<String>,
     },
 }
 
@@ -908,7 +1037,8 @@ pub async fn run() -> Result<()> {
                 }
                 UserCommand::List { target_workspace } => {
                     let workspace_id =
-                        resolve_workspace_arg(&state.pool, target_workspace.as_deref()).await?;
+                        resolve_required_workspace_arg(&state.pool, target_workspace.as_deref())
+                            .await?;
                     let users = list_users(&state.pool, &workspace_id).await?;
                     print_output(
                         cli.json,
@@ -923,7 +1053,8 @@ pub async fn run() -> Result<()> {
                     target_workspace,
                 } => {
                     let workspace_id =
-                        resolve_workspace_arg(&state.pool, target_workspace.as_deref()).await?;
+                        resolve_required_workspace_arg(&state.pool, target_workspace.as_deref())
+                            .await?;
                     let user = get_user_view(&state.pool, &workspace_id, handle).await?;
                     print_output(cli.json, &user)?;
                 }
@@ -932,7 +1063,8 @@ pub async fn run() -> Result<()> {
                     target_workspace,
                 } => {
                     let workspace_id =
-                        resolve_workspace_arg(&state.pool, target_workspace.as_deref()).await?;
+                        resolve_required_workspace_arg(&state.pool, target_workspace.as_deref())
+                            .await?;
                     let user = disable_user(&state, &workspace_id, handle, None).await?;
                     print_output(cli.json, &user)?;
                 }
@@ -949,10 +1081,16 @@ pub async fn run() -> Result<()> {
                         std::process::exit(1);
                     }
                 }
-                ConfigCommand::Apply { dry_run } => {
+                ConfigCommand::Apply {
+                    target_workspace,
+                    dry_run,
+                } => {
                     let state = load_state(&cli).await?;
                     let cfg = load_config(&paths.config)?;
-                    let report = apply_config(&state, &cfg, *dry_run).await?;
+                    let workspace_id =
+                        resolve_required_workspace_arg(&state.pool, target_workspace.as_deref())
+                            .await?;
+                    let report = apply_config(&state, &cfg, *dry_run, &workspace_id).await?;
                     print_output(cli.json, &report)?;
                 }
                 ConfigCommand::Export => {
@@ -972,8 +1110,10 @@ pub async fn run() -> Result<()> {
                     let actor = create_actor(&state, args, None).await?;
                     print_output(cli.json, &actor)?;
                 }
-                ActorCommand::List => {
-                    let workspace_id = get_workspace_id(&state.pool).await?;
+                ActorCommand::List { target_workspace } => {
+                    let workspace_id =
+                        resolve_required_workspace_arg(&state.pool, target_workspace.as_deref())
+                            .await?;
                     let actors = list_actors(&state, &workspace_id).await?;
                     print_output(
                         cli.json,
@@ -983,12 +1123,25 @@ pub async fn run() -> Result<()> {
                         },
                     )?;
                 }
-                ActorCommand::Show { handle } => {
-                    let actor = get_actor_view(&state.pool, handle).await?;
+                ActorCommand::Show {
+                    handle,
+                    target_workspace,
+                } => {
+                    let workspace_id =
+                        resolve_required_workspace_arg(&state.pool, target_workspace.as_deref())
+                            .await?;
+                    let actor =
+                        get_actor_view_in_workspace(&state.pool, &workspace_id, handle).await?;
                     print_output(cli.json, &actor)?;
                 }
-                ActorCommand::Disable { handle } => {
-                    let actor = disable_actor(&state, handle).await?;
+                ActorCommand::Disable {
+                    handle,
+                    target_workspace,
+                } => {
+                    let workspace_id =
+                        resolve_required_workspace_arg(&state.pool, target_workspace.as_deref())
+                            .await?;
+                    let actor = disable_actor_in_workspace(&state, &workspace_id, handle).await?;
                     print_output(cli.json, &actor)?;
                 }
                 ActorCommand::SetRole(args) => {
@@ -1004,8 +1157,11 @@ pub async fn run() -> Result<()> {
                     let token = create_token(&state, args, None).await?;
                     print_output(cli.json, &token)?;
                 }
-                TokenCommand::List => {
-                    let tokens = list_tokens(&state.pool).await?;
+                TokenCommand::List { target_workspace } => {
+                    let workspace_id =
+                        resolve_required_workspace_arg(&state.pool, target_workspace.as_deref())
+                            .await?;
+                    let tokens = list_tokens_in_workspace(&state.pool, &workspace_id).await?;
                     print_output(
                         cli.json,
                         &Page {
@@ -1014,8 +1170,14 @@ pub async fn run() -> Result<()> {
                         },
                     )?;
                 }
-                TokenCommand::Revoke { token_id } => {
-                    let token = revoke_token(&state, token_id, None).await?;
+                TokenCommand::Revoke {
+                    token_id,
+                    target_workspace,
+                } => {
+                    let workspace_id =
+                        resolve_required_workspace_arg(&state.pool, target_workspace.as_deref())
+                            .await?;
+                    let token = revoke_token_in_workspace(&state, token_id, &workspace_id).await?;
                     print_output(cli.json, &token)?;
                 }
             }
@@ -1043,18 +1205,16 @@ pub async fn run() -> Result<()> {
             match command {
                 ImportCommand::Preview { file } => {
                     let report = import_preview(file)?;
-                    record_system_event(
-                        &state,
-                        "import.previewed",
-                        "import",
-                        "preview",
-                        report.clone(),
-                    )
-                    .await?;
                     print_output(cli.json, &report)?;
                 }
-                ImportCommand::Run { file } => {
-                    let report = import_run(&state, file).await?;
+                ImportCommand::Run {
+                    file,
+                    target_workspace,
+                } => {
+                    let workspace_id =
+                        resolve_required_workspace_arg(&state.pool, target_workspace.as_deref())
+                            .await?;
+                    let report = import_run(&state, file, &workspace_id).await?;
                     print_output(cli.json, &report)?;
                 }
             }
@@ -1062,12 +1222,24 @@ pub async fn run() -> Result<()> {
         Command::Export { command } => {
             let state = load_state(&cli).await?;
             match command {
-                ExportCommand::Issuepack { output } => {
-                    let report = export_issuepack(&state, output).await?;
+                ExportCommand::Issuepack {
+                    output,
+                    target_workspace,
+                } => {
+                    let workspace_id =
+                        resolve_required_workspace_arg(&state.pool, target_workspace.as_deref())
+                            .await?;
+                    let report = export_issuepack(&state, output, &workspace_id).await?;
                     print_output(cli.json, &report)?;
                 }
-                ExportCommand::Jsonl { output } => {
-                    let report = export_jsonl(&state, output).await?;
+                ExportCommand::Jsonl {
+                    output,
+                    target_workspace,
+                } => {
+                    let workspace_id =
+                        resolve_required_workspace_arg(&state.pool, target_workspace.as_deref())
+                            .await?;
+                    let report = export_jsonl(&state, output, &workspace_id).await?;
                     print_output(cli.json, &report)?;
                 }
             }
@@ -1096,9 +1268,9 @@ fn print_output<T: Serialize>(_as_json: bool, value: &T) -> Result<()> {
 }
 
 fn workspace_paths(cli: &Cli, for_init: bool) -> Result<WorkspacePaths> {
-    let root = if let Some(path) = &cli.workspace {
+    let root = if let Some(path) = &cli.state_dir {
         path.clone()
-    } else if let Ok(path) = env::var("ISSUE_TRACKER_WORKSPACE") {
+    } else if let Ok(path) = env::var("ISSUE_TRACKER_STATE_DIR") {
         PathBuf::from(path)
     } else if for_init {
         env::current_dir()?.join(".issue-tracker")
@@ -1125,7 +1297,7 @@ fn find_workspace(mut dir: PathBuf) -> Result<PathBuf> {
         }
         if !dir.pop() {
             return Err(anyhow!(
-                "workspace not found; run issue-tracker init or pass --workspace"
+                "state directory not found; run issue-tracker init or pass --state-dir"
             ));
         }
     }
@@ -1512,7 +1684,12 @@ fn validate_config(config: &ConfigFile) -> Value {
     json!({"valid": errors.is_empty(), "errors": errors})
 }
 
-async fn apply_config(state: &AppState, cfg: &ConfigFile, dry_run: bool) -> Result<Value> {
+async fn apply_config(
+    state: &AppState,
+    cfg: &ConfigFile,
+    dry_run: bool,
+    workspace_id: &str,
+) -> Result<Value> {
     let report = validate_config(cfg);
     if !report["valid"].as_bool().unwrap_or(false) {
         return Ok(json!({"valid": false, "dry_run": dry_run, "errors": report["errors"].clone()}));
@@ -1526,18 +1703,17 @@ async fn apply_config(state: &AppState, cfg: &ConfigFile, dry_run: bool) -> Resu
     if dry_run {
         return Ok(json!({"valid": true, "dry_run": true, "plan": plan, "applied": false}));
     }
-    let workspace_id = get_workspace_id(&state.pool).await?;
     let actor_id = get_actor_id_in_workspace(&state.pool, &workspace_id, "system").await?;
     let content = toml::to_string_pretty(cfg)?;
     let mut tx = state.pool.begin().await?;
-    sync_config_catalog_tx(&mut tx, &workspace_id, cfg).await?;
+    sync_config_catalog_tx(&mut tx, workspace_id, cfg).await?;
     let version: i64 =
         sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) + 1 FROM config_snapshots")
             .fetch_one(&mut *tx)
             .await?;
     sqlx::query("INSERT INTO config_snapshots (config_snapshot_id, workspace_id, version, content_toml, content_hash, created_at, created_by_actor_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
         .bind(new_id())
-        .bind(&workspace_id)
+        .bind(workspace_id)
         .bind(version)
         .bind(&content)
         .bind(digest_hex(content.as_bytes()))
@@ -1547,10 +1723,10 @@ async fn apply_config(state: &AppState, cfg: &ConfigFile, dry_run: bool) -> Resu
         .await?;
     record_event_tx(
         &mut tx,
-        &workspace_id,
+        workspace_id,
         None,
         "config",
-        &workspace_id,
+        workspace_id,
         None,
         &actor_id,
         "config.applied",
@@ -1618,7 +1794,7 @@ async fn create_user(
     let workspace_id = if let Some(ctx) = ctx {
         ctx.workspace_id.clone()
     } else {
-        resolve_workspace_arg(&state.pool, args.target_workspace.as_deref()).await?
+        resolve_required_workspace_arg(&state.pool, args.target_workspace.as_deref()).await?
     };
     let user_id = new_id();
     let now = now()?;
@@ -1737,7 +1913,7 @@ async fn create_actor(
     let workspace_id = if let Some(ctx) = ctx {
         ctx.workspace_id.clone()
     } else {
-        resolve_workspace_arg(&state.pool, args.target_workspace.as_deref()).await?
+        resolve_required_workspace_arg(&state.pool, args.target_workspace.as_deref()).await?
     };
     let actor_id = new_id();
     let now = now()?;
@@ -1845,44 +2021,6 @@ async fn get_actor_view_in_workspace(
     actor_from_row(row)
 }
 
-async fn disable_actor(state: &AppState, handle: &str) -> Result<ActorView> {
-    let actor_id = get_actor_id(&state.pool, handle).await?;
-    let now = now()?;
-    let workspace_id: String =
-        sqlx::query_scalar("SELECT workspace_id FROM actors WHERE actor_id = ?1")
-            .bind(&actor_id)
-            .fetch_one(&state.pool)
-            .await?;
-    let system_id = get_actor_id_in_workspace(&state.pool, &workspace_id, "system").await?;
-    let mut tx = state.pool.begin().await?;
-    sqlx::query("UPDATE actors SET status = 'disabled', updated_at = ?1 WHERE actor_id = ?2")
-        .bind(&now)
-        .bind(&actor_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("UPDATE users SET status = 'disabled', updated_at = ?1 WHERE user_id = (SELECT user_id FROM actors WHERE actor_id = ?2)")
-        .bind(&now)
-        .bind(&actor_id)
-        .execute(&mut *tx)
-        .await?;
-    record_event_tx(
-        &mut tx,
-        &workspace_id,
-        None,
-        "actor",
-        &actor_id,
-        None,
-        &system_id,
-        "actor.disabled",
-        json!({"handle": handle}),
-        None,
-        None,
-    )
-    .await?;
-    tx.commit().await?;
-    get_actor_view_in_workspace(&state.pool, &workspace_id, handle).await
-}
-
 async fn disable_actor_in_workspace(
     state: &AppState,
     workspace_id: &str,
@@ -1934,7 +2072,7 @@ async fn set_actor_role(
     let workspace_id = if let Some(ctx) = ctx {
         ctx.workspace_id.clone()
     } else {
-        resolve_workspace_arg(&state.pool, args.target_workspace.as_deref()).await?
+        resolve_required_workspace_arg(&state.pool, args.target_workspace.as_deref()).await?
     };
     let actor_id = get_actor_id_in_workspace(&state.pool, &workspace_id, &args.handle).await?;
     let project_id = if let Some(project) = &args.project {
@@ -2045,7 +2183,7 @@ async fn create_token(
     let workspace_id = if let Some(ctx) = issuer {
         ctx.workspace_id.clone()
     } else {
-        resolve_workspace_arg(&state.pool, args.target_workspace.as_deref()).await?
+        resolve_required_workspace_arg(&state.pool, args.target_workspace.as_deref()).await?
     };
     if let Some(ctx) = issuer {
         authorize_token_create(state, ctx, actor_handle, args).await?;
@@ -2192,10 +2330,16 @@ fn action_for_scope(scope: &str) -> Option<Action> {
     })
 }
 
-async fn list_tokens(pool: &SqlitePool) -> Result<Vec<TokenSummary>> {
-    let rows = sqlx::query("SELECT token_id FROM tokens ORDER BY created_at DESC")
-        .fetch_all(pool)
-        .await?;
+async fn list_tokens_in_workspace(
+    pool: &SqlitePool,
+    workspace_id: &str,
+) -> Result<Vec<TokenSummary>> {
+    let rows = sqlx::query(
+        "SELECT t.token_id FROM tokens t JOIN actors a ON a.actor_id = t.actor_id WHERE a.workspace_id = ?1 ORDER BY t.created_at DESC",
+    )
+    .bind(workspace_id)
+    .fetch_all(pool)
+    .await?;
     let mut out = Vec::new();
     for row in rows {
         let token_id: String = row.try_get("token_id")?;
@@ -2290,6 +2434,18 @@ async fn revoke_token(
     .await?;
     tx.commit().await?;
     get_token_summary(&state.pool, token_id).await
+}
+
+async fn revoke_token_in_workspace(
+    state: &AppState,
+    token_id: &str,
+    workspace_id: &str,
+) -> Result<TokenSummary> {
+    let token_workspace_id = resolve_token_workspace(&state.pool, token_id).await?;
+    if token_workspace_id != workspace_id {
+        return Err(anyhow!("token not found in workspace: {token_id}"));
+    }
+    revoke_token(state, token_id, None).await
 }
 
 async fn get_token_summary(pool: &SqlitePool, token_id: &str) -> Result<TokenSummary> {
@@ -3957,12 +4113,12 @@ async fn resolve_token_workspace(pool: &SqlitePool, token_id: &str) -> Result<St
     .ok_or_else(|| anyhow!("token not found: {token_id}"))
 }
 
-async fn resolve_workspace_arg(pool: &SqlitePool, workspace: Option<&str>) -> Result<String> {
-    if let Some(workspace) = workspace {
-        get_workspace_id_by_name_or_id(pool, workspace).await
-    } else {
-        get_workspace_id(pool).await
-    }
+async fn resolve_required_workspace_arg(
+    pool: &SqlitePool,
+    workspace: Option<&str>,
+) -> Result<String> {
+    let workspace = workspace.ok_or_else(|| anyhow!("--workspace is required"))?;
+    get_workspace_id_by_name_or_id(pool, workspace).await
 }
 
 async fn get_project_id(pool: &SqlitePool, key: &str) -> Result<String> {
@@ -4176,16 +4332,16 @@ async fn record_event_tx(
 
 async fn record_system_event(
     state: &AppState,
+    workspace_id: &str,
     action: &str,
     entity_type: &str,
     entity_id: &str,
     payload: Value,
 ) -> Result<()> {
-    let workspace_id = get_workspace_id(&state.pool).await?;
-    let system_id = get_actor_id_in_workspace(&state.pool, &workspace_id, "system").await?;
+    let system_id = get_actor_id_in_workspace(&state.pool, workspace_id, "system").await?;
     record_event_pool(
         &state.pool,
-        &workspace_id,
+        workspace_id,
         None,
         entity_type,
         entity_id,
@@ -4223,17 +4379,16 @@ fn import_preview(file: &Path) -> Result<Value> {
     Ok(json!({"valid": true, "count": items.len(), "errors": []}))
 }
 
-async fn import_run(state: &AppState, file: &Path) -> Result<Value> {
+async fn import_run(state: &AppState, file: &Path, workspace_id: &str) -> Result<Value> {
     let items = parse_import_file(file)?;
-    let workspace_id = get_workspace_id(&state.pool).await?;
-    let workspace_name = get_workspace_name(&state.pool, &workspace_id).await?;
-    let system_actor_id = get_actor_id_in_workspace(&state.pool, &workspace_id, "system").await?;
+    let workspace_name = get_workspace_name(&state.pool, workspace_id).await?;
+    let system_actor_id = get_actor_id_in_workspace(&state.pool, workspace_id, "system").await?;
     let system = AuthContext {
         request_id: new_id(),
         actor_id: system_actor_id.clone(),
         actor_handle: "system".to_string(),
         actor_kind: ActorKind::System,
-        workspace_id: workspace_id.clone(),
+        workspace_id: workspace_id.to_string(),
         workspace_name,
         token_id: None,
         scopes: ["admin:all".to_string()].into_iter().collect(),
@@ -4252,7 +4407,7 @@ async fn import_run(state: &AppState, file: &Path) -> Result<Value> {
     }
     record_event_tx(
         &mut tx,
-        &workspace_id,
+        workspace_id,
         None,
         "import",
         "run",
@@ -4343,27 +4498,35 @@ fn csv_external(row: &BTreeMap<String, String>) -> Value {
     Value::Object(external)
 }
 
-async fn export_manifest(state: &AppState) -> Result<Value> {
-    let issues: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM issues")
+async fn export_manifest(state: &AppState, workspace_id: &str) -> Result<Value> {
+    let workspace_name = get_workspace_name(&state.pool, workspace_id).await?;
+    let issues: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM issues i JOIN projects p ON p.project_id = i.project_id WHERE p.workspace_id = ?1",
+    )
+        .bind(workspace_id)
         .fetch_one(&state.pool)
         .await?;
-    let comments: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM comments")
+    let comments: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM comments c JOIN issues i ON i.issue_id = c.issue_id JOIN projects p ON p.project_id = i.project_id WHERE p.workspace_id = ?1",
+    )
+        .bind(workspace_id)
         .fetch_one(&state.pool)
         .await?;
-    let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+    let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE workspace_id = ?1")
+        .bind(workspace_id)
         .fetch_one(&state.pool)
         .await?;
     Ok(json!({
         "format": "issue-tracker.issuepack",
         "version": "0.1",
         "exported_at": now()?,
-        "workspace": {"name": state.config.workspace.name},
+        "workspace": {"id": workspace_id, "name": workspace_name},
         "counts": {"issues": issues, "comments": comments, "events": events}
     }))
 }
 
-async fn export_issuepack(state: &AppState, output: &Path) -> Result<Value> {
-    let manifest = export_manifest(state).await?;
+async fn export_issuepack(state: &AppState, output: &Path, workspace_id: &str) -> Result<Value> {
+    let manifest = export_manifest(state, workspace_id).await?;
     fs::create_dir_all(output)?;
     fs::write(
         output.join("manifest.json"),
@@ -4373,26 +4536,65 @@ async fn export_issuepack(state: &AppState, output: &Path) -> Result<Value> {
         output.join("config.toml"),
         toml::to_string_pretty(&*state.config)?,
     )?;
-    export_table_jsonl(&state.pool, "actors", &output.join("actors.jsonl")).await?;
-    export_table_jsonl(&state.pool, "projects", &output.join("projects.jsonl")).await?;
-    export_table_jsonl(&state.pool, "issues", &output.join("issues.jsonl")).await?;
-    export_table_jsonl(&state.pool, "comments", &output.join("comments.jsonl")).await?;
-    export_table_jsonl(&state.pool, "labels", &output.join("labels.jsonl")).await?;
+    export_table_jsonl(
+        &state.pool,
+        "actors",
+        &output.join("actors.jsonl"),
+        workspace_id,
+    )
+    .await?;
+    export_table_jsonl(
+        &state.pool,
+        "projects",
+        &output.join("projects.jsonl"),
+        workspace_id,
+    )
+    .await?;
+    export_table_jsonl(
+        &state.pool,
+        "issues",
+        &output.join("issues.jsonl"),
+        workspace_id,
+    )
+    .await?;
+    export_table_jsonl(
+        &state.pool,
+        "comments",
+        &output.join("comments.jsonl"),
+        workspace_id,
+    )
+    .await?;
+    export_table_jsonl(
+        &state.pool,
+        "labels",
+        &output.join("labels.jsonl"),
+        workspace_id,
+    )
+    .await?;
     export_table_jsonl(
         &state.pool,
         "issue_labels",
         &output.join("issue_labels.jsonl"),
+        workspace_id,
     )
     .await?;
     export_table_jsonl(
         &state.pool,
         "issue_links",
         &output.join("issue_links.jsonl"),
+        workspace_id,
     )
     .await?;
-    export_table_jsonl(&state.pool, "events", &output.join("events.jsonl")).await?;
+    export_table_jsonl(
+        &state.pool,
+        "events",
+        &output.join("events.jsonl"),
+        workspace_id,
+    )
+    .await?;
     record_system_event(
         state,
+        workspace_id,
         "export.completed",
         "export",
         "issuepack",
@@ -4402,7 +4604,12 @@ async fn export_issuepack(state: &AppState, output: &Path) -> Result<Value> {
     Ok(json!({"output": output, "manifest": manifest}))
 }
 
-async fn export_table_jsonl(pool: &SqlitePool, table: &str, output: &Path) -> Result<()> {
+async fn export_table_jsonl(
+    pool: &SqlitePool,
+    table: &str,
+    output: &Path,
+    workspace_id: &str,
+) -> Result<()> {
     let columns = match table {
         "actors" => [
             "actor_id",
@@ -4498,13 +4705,37 @@ async fn export_table_jsonl(pool: &SqlitePool, table: &str, output: &Path) -> Re
         .as_slice(),
         _ => return Err(anyhow!("unsupported export table")),
     };
+    let column_prefix = match table {
+        "actors" | "projects" | "labels" | "events" => table,
+        "issues" => "i",
+        "comments" => "c",
+        "issue_labels" | "issue_links" => "il",
+        _ => return Err(anyhow!("unsupported export table")),
+    };
     let select_columns = columns
         .iter()
-        .map(|column| format!("CAST({column} AS TEXT) AS {column}"))
+        .map(|column| format!("CAST({column_prefix}.{column} AS TEXT) AS {column}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let sql = format!("SELECT {select_columns} FROM {table} ORDER BY 1");
-    let rows = sqlx::query(&sql).fetch_all(pool).await?;
+    let sql = match table {
+        "actors" | "projects" | "labels" | "events" => {
+            format!("SELECT {select_columns} FROM {table} WHERE workspace_id = ?1 ORDER BY 1")
+        }
+        "issues" => format!(
+            "SELECT {select_columns} FROM issues i JOIN projects p ON p.project_id = i.project_id WHERE p.workspace_id = ?1 ORDER BY 1"
+        ),
+        "comments" => format!(
+            "SELECT {select_columns} FROM comments c JOIN issues i ON i.issue_id = c.issue_id JOIN projects p ON p.project_id = i.project_id WHERE p.workspace_id = ?1 ORDER BY 1"
+        ),
+        "issue_labels" => format!(
+            "SELECT {select_columns} FROM issue_labels il JOIN labels l ON l.label_id = il.label_id WHERE l.workspace_id = ?1 ORDER BY 1"
+        ),
+        "issue_links" => format!(
+            "SELECT {select_columns} FROM issue_links il JOIN issues i ON i.issue_id = il.source_issue_id JOIN projects p ON p.project_id = i.project_id WHERE p.workspace_id = ?1 ORDER BY 1"
+        ),
+        _ => return Err(anyhow!("unsupported export table")),
+    };
+    let rows = sqlx::query(&sql).bind(workspace_id).fetch_all(pool).await?;
     let mut file = fs::File::create(output)?;
     for row in rows {
         let mut item = Map::new();
@@ -4520,10 +4751,11 @@ async fn export_table_jsonl(pool: &SqlitePool, table: &str, output: &Path) -> Re
     Ok(())
 }
 
-async fn export_jsonl(state: &AppState, output: &Path) -> Result<Value> {
+async fn export_jsonl(state: &AppState, output: &Path, workspace_id: &str) -> Result<Value> {
     let rows = sqlx::query(
-        "SELECT key, title, body, status, priority, external_json FROM issues ORDER BY key",
+        "SELECT i.key, i.title, i.body, i.status, i.priority, i.external_json FROM issues i JOIN projects p ON p.project_id = i.project_id WHERE p.workspace_id = ?1 ORDER BY i.key",
     )
+    .bind(workspace_id)
     .fetch_all(&state.pool)
     .await?;
     let mut file = fs::File::create(output)?;
@@ -4540,6 +4772,7 @@ async fn export_jsonl(state: &AppState, output: &Path) -> Result<Value> {
     }
     record_system_event(
         state,
+        workspace_id,
         "export.completed",
         "export",
         "jsonl",

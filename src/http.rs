@@ -597,7 +597,7 @@ async fn http_apply_config(
     headers: HeaderMap,
     Json(input): Json<Value>,
 ) -> HttpResult<Value> {
-    let _ctx = require_auth(&state, &headers, "config:write").await?;
+    let ctx = require_auth(&state, &headers, "config:write").await?;
     let dry_run = input
         .get("dry_run")
         .and_then(Value::as_bool)
@@ -609,7 +609,9 @@ async fn http_apply_config(
     } else {
         (*state.config).clone()
     };
-    Ok(Json(apply_config(&state, &cfg, dry_run).await?))
+    Ok(Json(
+        apply_config(&state, &cfg, dry_run, &ctx.workspace_id).await?,
+    ))
 }
 
 async fn http_import_preview(
@@ -676,16 +678,19 @@ async fn http_export_issuepack(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> HttpResult<Value> {
-    let _ctx = require_auth(&state, &headers, "export:run").await?;
-    Ok(Json(export_manifest(&state).await?))
+    let ctx = require_auth(&state, &headers, "export:run").await?;
+    Ok(Json(export_manifest(&state, &ctx.workspace_id).await?))
 }
 
 async fn http_export_jsonl(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> HttpResult<Value> {
-    let _ctx = require_auth(&state, &headers, "export:run").await?;
-    let issues: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM issues")
+    let ctx = require_auth(&state, &headers, "export:run").await?;
+    let issues: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM issues i JOIN projects p ON p.project_id = i.project_id WHERE p.workspace_id = ?1",
+    )
+        .bind(&ctx.workspace_id)
         .fetch_one(&state.pool)
         .await?;
     Ok(Json(json!({"format": "jsonl", "issues": issues})))

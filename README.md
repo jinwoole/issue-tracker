@@ -1,6 +1,6 @@
 # Issue Tracker
 
-A headless, single-binary issue engine designed for automation and integration.
+**Issue Tracker is a local-first single-binary issue system for AI agents and automation.**
 
 [📖 한국어](docs/ko/README.md)
 
@@ -35,16 +35,21 @@ $ issue-tracker serve --addr 127.0.0.1:8787
 
 The same server exposes both the HTTP API and MCP at `POST /mcp`.
 
+### Guides
+
+- [CLI Guide](docs/guide/cli.md): Full command reference with options and examples.
+- [Codex MCP Guide](docs/guide/codex-mcp.md): Connect the HTTP MCP endpoint to Codex Mac GUI.
+
 ## API Usage
 
 ### Provision Actor
 ```bash
-$ issue-tracker actor create --kind service --handle ci-bot --name "CI Bot"
+$ issue-tracker actor create --workspace my-workspace --kind service --handle ci-bot --name "CI Bot"
 ```
 
 ### Issue Token
 ```bash
-$ issue-tracker token create --actor ci-bot --scope issue:create --scope issue:read
+$ issue-tracker token create --workspace my-workspace --actor ci-bot --scope issue:create --scope issue:read
 ```
 
 ### Create Issue

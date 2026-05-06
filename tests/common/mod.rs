@@ -23,7 +23,7 @@ pub fn free_port() -> u16 {
 
 pub fn spawn_server(workspace: &str, addr: &str) -> Child {
     bin()
-        .args(["--workspace", workspace, "serve", "--addr", addr])
+        .args(["--state-dir", workspace, "serve", "--addr", addr])
         .env("ISSUE_TRACKER_LOG", "error")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -51,7 +51,7 @@ pub async fn wait_ready(port: u16, server: &mut Child) {
 pub fn init_workspace(workspace: &str) {
     let output = bin()
         .args([
-            "--workspace",
+            "--state-dir",
             workspace,
             "init",
             "--name",
@@ -71,10 +71,12 @@ pub fn init_workspace(workspace: &str) {
 pub fn create_actor(workspace: &str, handle: &str) {
     let output = bin()
         .args([
-            "--workspace",
+            "--state-dir",
             workspace,
             "actor",
             "create",
+            "--workspace",
+            "personal",
             "--kind",
             "agent",
             "--handle",
@@ -100,7 +102,15 @@ pub fn create_project(workspace: &str, key: &str) {
         std::fs::write(&config_path, config).unwrap();
     }
     let output = bin()
-        .args(["--workspace", workspace, "--json", "config", "apply"])
+        .args([
+            "--state-dir",
+            workspace,
+            "--json",
+            "config",
+            "apply",
+            "--workspace",
+            "personal",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -112,7 +122,15 @@ pub fn create_project(workspace: &str, key: &str) {
 
 pub fn disable_actor(workspace: &str, handle: &str) {
     let output = bin()
-        .args(["--workspace", workspace, "actor", "disable", handle])
+        .args([
+            "--state-dir",
+            workspace,
+            "actor",
+            "disable",
+            handle,
+            "--workspace",
+            "personal",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -125,10 +143,12 @@ pub fn disable_actor(workspace: &str, handle: &str) {
 pub fn set_actor_role(workspace: &str, handle: &str, role: &str) {
     let output = bin()
         .args([
-            "--workspace",
+            "--state-dir",
             workspace,
             "actor",
             "set-role",
+            "--workspace",
+            "personal",
             "--handle",
             handle,
             "--role",
@@ -145,11 +165,13 @@ pub fn set_actor_role(workspace: &str, handle: &str, role: &str) {
 
 pub fn create_token(workspace: &str, actor: &str, scopes: &[&str], projects: &[&str]) -> String {
     let mut args = vec![
-        "--workspace".to_string(),
+        "--state-dir".to_string(),
         workspace.to_string(),
         "--json".to_string(),
         "token".to_string(),
         "create".to_string(),
+        "--workspace".to_string(),
+        "personal".to_string(),
         "--actor".to_string(),
         actor.to_string(),
         "--name".to_string(),

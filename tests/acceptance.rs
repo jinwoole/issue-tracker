@@ -38,13 +38,209 @@ fn mcp_initialize(id: i64) -> Value {
 }
 
 #[test]
+fn cli_help_includes_descriptions_examples_and_option_details() {
+    let output = bin().arg("--help").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("Initialize a workspace on disk"));
+    assert!(help.contains("Run the HTTP API and MCP server"));
+    assert!(help.contains("--state-dir <STATE_DIR>"));
+    assert!(!help.contains("--workspace <WORKSPACE>"));
+    assert!(!help.contains("--token <TOKEN>"));
+    assert!(help.contains("Examples:"));
+    assert!(help.contains("issue-tracker token create --workspace personal --actor ci-bot"));
+
+    let output = bin().args(["token", "create", "--help"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("Create a scoped token for an actor"));
+    assert!(help.contains("--workspace <TARGET_WORKSPACE>"));
+    assert!(help.contains("Permission scope. Repeat this flag to add multiple scopes"));
+    assert!(help.contains("Expiration duration, such as `30d`, `12h`, or `3600s`"));
+
+    let output = bin().args(["actor", "list", "--help"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("--workspace <TARGET_WORKSPACE>"));
+}
+
+#[test]
+fn cli_workspace_scoped_commands_require_and_filter_workspace() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = workspace_arg(tmp.path());
+    init_workspace(&state_dir);
+
+    let output = bin()
+        .args([
+            "--state-dir",
+            &state_dir,
+            "workspace",
+            "create",
+            "--name",
+            "team",
+            "--project",
+            "CORE",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    for workspace in ["personal", "team"] {
+        let output = bin()
+            .args([
+                "--state-dir",
+                &state_dir,
+                "--json",
+                "actor",
+                "create",
+                "--workspace",
+                workspace,
+                "--kind",
+                "agent",
+                "--handle",
+                "shared-worker",
+                "--name",
+                workspace,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let output = bin()
+            .args([
+                "--state-dir",
+                &state_dir,
+                "--json",
+                "token",
+                "create",
+                "--workspace",
+                workspace,
+                "--actor",
+                "shared-worker",
+                "--name",
+                workspace,
+                "--scope",
+                "issue:read",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let personal_actor: Value = serde_json::from_slice(
+        &bin()
+            .args([
+                "--state-dir",
+                &state_dir,
+                "--json",
+                "actor",
+                "show",
+                "shared-worker",
+                "--workspace",
+                "personal",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let team_actor: Value = serde_json::from_slice(
+        &bin()
+            .args([
+                "--state-dir",
+                &state_dir,
+                "--json",
+                "actor",
+                "show",
+                "shared-worker",
+                "--workspace",
+                "team",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(personal_actor["display_name"], "personal");
+    assert_eq!(team_actor["display_name"], "team");
+
+    let personal_tokens: Value = serde_json::from_slice(
+        &bin()
+            .args([
+                "--state-dir",
+                &state_dir,
+                "--json",
+                "token",
+                "list",
+                "--workspace",
+                "personal",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let team_tokens: Value = serde_json::from_slice(
+        &bin()
+            .args([
+                "--state-dir",
+                &state_dir,
+                "--json",
+                "token",
+                "list",
+                "--workspace",
+                "team",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(personal_tokens["items"].as_array().unwrap().len(), 1);
+    assert_eq!(team_tokens["items"].as_array().unwrap().len(), 1);
+    assert_eq!(personal_tokens["items"][0]["name"], "personal");
+    assert_eq!(team_tokens["items"][0]["name"], "team");
+
+    let missing_workspace = bin()
+        .args(["--state-dir", &state_dir, "actor", "list"])
+        .output()
+        .unwrap();
+    assert!(!missing_workspace.status.success());
+    assert!(String::from_utf8_lossy(&missing_workspace.stderr).contains("--workspace"));
+}
+
+#[test]
 fn cli_initializes_workspace_creates_actors_tokens_and_keeps_raw_tokens_out_of_db() {
     let tmp = TempDir::new().unwrap();
     let workspace = workspace_arg(tmp.path());
 
     let output = bin()
         .args([
-            "--workspace",
+            "--state-dir",
             &workspace,
             "--json",
             "init",
@@ -71,7 +267,7 @@ fn cli_initializes_workspace_creates_actors_tokens_and_keeps_raw_tokens_out_of_d
     assert!(tmp.path().join(".issue-tracker/secret").exists());
 
     let output = bin()
-        .args(["--workspace", &workspace, "--json", "config", "validate"])
+        .args(["--state-dir", &workspace, "--json", "config", "validate"])
         .output()
         .unwrap();
     assert!(
@@ -84,11 +280,13 @@ fn cli_initializes_workspace_creates_actors_tokens_and_keeps_raw_tokens_out_of_d
 
     let output = bin()
         .args([
-            "--workspace",
+            "--state-dir",
             &workspace,
             "--json",
             "actor",
             "create",
+            "--workspace",
+            "personal",
             "--kind",
             "agent",
             "--handle",
@@ -109,11 +307,13 @@ fn cli_initializes_workspace_creates_actors_tokens_and_keeps_raw_tokens_out_of_d
 
     let output = bin()
         .args([
-            "--workspace",
+            "--state-dir",
             &workspace,
             "--json",
             "token",
             "create",
+            "--workspace",
+            "personal",
             "--actor",
             "claude-code-worker",
             "--name",
@@ -164,11 +364,13 @@ fn cli_initializes_workspace_creates_actors_tokens_and_keeps_raw_tokens_out_of_d
 
     let output = bin()
         .args([
-            "--workspace",
+            "--state-dir",
             &workspace,
             "--json",
             "token",
             "create",
+            "--workspace",
+            "personal",
             "--actor",
             "system",
             "--name",
@@ -204,11 +406,13 @@ async fn http_token_management_is_limited_to_self_and_cannot_escalate() {
     );
     let other_output = bin()
         .args([
-            "--workspace",
+            "--state-dir",
             &workspace,
             "--json",
             "token",
             "create",
+            "--workspace",
+            "personal",
             "--actor",
             "other",
             "--name",
@@ -495,11 +699,13 @@ async fn http_issue_flow_enforces_bearer_auth_and_records_events() {
     disable_actor(&workspace, "disabled-assignee");
     let output = bin()
         .args([
-            "--workspace",
+            "--state-dir",
             &workspace,
             "--json",
             "token",
             "create",
+            "--workspace",
+            "personal",
             "--actor",
             "worker",
             "--name",
@@ -945,6 +1151,22 @@ async fn serve_exposes_http_mcp_and_returns_json_rpc_errors() {
         .unwrap()
         .iter()
         .all(|tool| tool["_meta"]["requiredScope"].is_string()));
+    let create_tool = response["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "issue.create")
+        .unwrap();
+    let create_schema = &create_tool["inputSchema"]["properties"];
+    assert_eq!(
+        create_schema["priority"]["enum"],
+        json!(["p0", "p1", "p2", "p3", null])
+    );
+    assert!(create_schema["priority"]["description"]
+        .as_str()
+        .unwrap()
+        .contains("p3 = Low"));
+    assert_eq!(create_schema["project"]["default"], json!("CORE"));
 
     let (_, me_tool) = mcp_post(
         &client,
@@ -1533,11 +1755,13 @@ async fn http_mcp_rejects_disabled_revoked_and_expired_tokens() {
 
     let revoked_output = bin()
         .args([
-            "--workspace",
+            "--state-dir",
             &workspace,
             "--json",
             "token",
             "create",
+            "--workspace",
+            "personal",
             "--actor",
             "revoked",
             "--name",
@@ -1556,7 +1780,15 @@ async fn http_mcp_rejects_disabled_revoked_and_expired_tokens() {
     let revoked = revoked_created["token"].as_str().unwrap().to_string();
     let revoked_id = revoked_created["token_summary"]["id"].as_str().unwrap();
     let revoke = bin()
-        .args(["--workspace", &workspace, "token", "revoke", revoked_id])
+        .args([
+            "--state-dir",
+            &workspace,
+            "token",
+            "revoke",
+            revoked_id,
+            "--workspace",
+            "personal",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -1567,11 +1799,13 @@ async fn http_mcp_rejects_disabled_revoked_and_expired_tokens() {
 
     let expired_output = bin()
         .args([
-            "--workspace",
+            "--state-dir",
             &workspace,
             "--json",
             "token",
             "create",
+            "--workspace",
+            "personal",
             "--actor",
             "expired",
             "--name",
@@ -1898,12 +2132,14 @@ fn cli_import_export_handles_jsonl_csv_and_issuepack_files() {
     .unwrap();
     let output = bin()
         .args([
-            "--workspace",
+            "--state-dir",
             &workspace,
             "--json",
             "import",
             "run",
             jsonl.to_str().unwrap(),
+            "--workspace",
+            "personal",
         ])
         .output()
         .unwrap();
@@ -1925,7 +2161,7 @@ fn cli_import_export_handles_jsonl_csv_and_issuepack_files() {
     .unwrap();
     let output = bin()
         .args([
-            "--workspace",
+            "--state-dir",
             &workspace,
             "--json",
             "import",
@@ -1945,12 +2181,14 @@ fn cli_import_export_handles_jsonl_csv_and_issuepack_files() {
     );
     let output = bin()
         .args([
-            "--workspace",
+            "--state-dir",
             &workspace,
             "--json",
             "import",
             "run",
             csv.to_str().unwrap(),
+            "--workspace",
+            "personal",
         ])
         .output()
         .unwrap();
@@ -1967,13 +2205,15 @@ fn cli_import_export_handles_jsonl_csv_and_issuepack_files() {
     let pack = tmp.path().join("backup.tickpack");
     let output = bin()
         .args([
-            "--workspace",
+            "--state-dir",
             &workspace,
             "--json",
             "export",
             "issuepack",
             "--output",
             pack.to_str().unwrap(),
+            "--workspace",
+            "personal",
         ])
         .output()
         .unwrap();

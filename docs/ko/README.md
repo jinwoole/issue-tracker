@@ -1,6 +1,6 @@
 # Issue Tracker
 
-자동화와 시스템 연동을 위해 설계된 Headless 단일 바이너리 이슈 엔진입니다.
+**Issue Tracker는 AI 에이전트와 자동화를 위한 로컬 우선 단일 바이너리 이슈 시스템입니다.**
 
 [📖 English](../../README.md)
 
@@ -35,16 +35,21 @@ $ issue-tracker serve --addr 127.0.0.1:8787
 
 동일한 서버가 HTTP API와 `POST /mcp` MCP endpoint를 함께 제공합니다.
 
+### 가이드
+
+- [CLI 가이드](../guide/cli.md): 전체 명령어, 옵션, 예제 문서입니다.
+- [Codex MCP 가이드](../guide/codex-mcp.md): HTTP MCP endpoint를 Codex Mac GUI에 연결하는 방법입니다.
+
 ## API 연동
 
 ### Actor 생성
 ```bash
-$ issue-tracker actor create --kind service --handle ci-bot --name "CI Bot"
+$ issue-tracker actor create --workspace my-workspace --kind service --handle ci-bot --name "CI Bot"
 ```
 
 ### 토큰 발급
 ```bash
-$ issue-tracker token create --actor ci-bot --scope issue:create --scope issue:read
+$ issue-tracker token create --workspace my-workspace --actor ci-bot --scope issue:create --scope issue:read
 ```
 
 ### 이슈 생성
