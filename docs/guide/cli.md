@@ -1,394 +1,211 @@
 # Issue Tracker CLI Guide
 
-This guide documents every `issue-tracker` CLI command and the most common ways to use it.
+This guide walks through common `issue-tracker` CLI workflows. For every command, option, and argument, see the [CLI Reference](cli-reference.md).
 
-## Global Options
-
-Global options are passed before the command unless the option is marked as global in `--help`.
+## Install or Build
 
 ```bash
-issue-tracker [OPTIONS] <COMMAND>
+git clone https://github.com/your-org/issue-tracker.git
+cd issue-tracker
+cargo build --release
 ```
 
-- `--state-dir <PATH>`: State directory that contains `config.toml`, `secret`, and the SQLite database. Can also be set with `ISSUE_TRACKER_STATE_DIR`.
-- `--db <PATH>`: SQLite database path. Defaults to the current workspace database. Can also be set with `ISSUE_TRACKER_DATABASE_URL`.
-- `--json`: Print JSON output instead of human-oriented text.
-- `-h, --help`: Print help for the current command.
-- `-V, --version`: Print the binary version.
-
-## Workspace Setup
-
-### `init`
-
-Initializes a local workspace. This creates `.issue-tracker`, writes the default configuration, initializes the SQLite database, creates the first workspace/project, and provisions the local system actor.
+Use the release binary directly:
 
 ```bash
-issue-tracker init [OPTIONS]
+./target/release/issue-tracker --help
 ```
 
-Options:
+If the binary is installed on your `PATH`, use `issue-tracker` in place of `./target/release/issue-tracker`.
 
-- `--name <NAME>`: Initial workspace name. Default: `default-workspace`.
-- `--project <PROJECT>`: Initial project key. Default: `CORE`.
+## Initialize a Workspace
 
-Examples:
+Create the local state directory, default config, SQLite database, first workspace, and first project:
 
 ```bash
-issue-tracker init
 issue-tracker init --name personal --project CORE
+```
+
+This creates `.issue-tracker/` in the current directory. Most commands discover this directory automatically when run from the repository or a child directory.
+
+Use `--state-dir` when you want the state somewhere else:
+
+```bash
 issue-tracker --state-dir /srv/issues init --name engineering --project APP
 ```
 
-### `serve`
-
-Runs the HTTP server. The same listener serves the REST API under `/api/v1/...` and MCP at `POST /mcp`.
-
-```bash
-issue-tracker serve [OPTIONS]
-```
-
-Options:
-
-- `--addr <ADDR>`: Bind address. Default: `127.0.0.1:8787`.
-- `--require-token`: Require bearer-token authentication for all server requests. Required when binding to an external address.
-
-Examples:
-
-```bash
-issue-tracker serve
-issue-tracker serve --addr 127.0.0.1:8787
-issue-tracker serve --addr 0.0.0.0:8787 --require-token
-```
-
-### `health`
-
-Checks database connectivity.
-
-```bash
-issue-tracker health
-issue-tracker --json health
-```
-
-## Workspace Commands
-
-### `workspace create`
-
-Creates a workspace and default project.
-
-```bash
-issue-tracker workspace create --name <NAME> [OPTIONS]
-```
-
-Options:
-
-- `--name <NAME>`: Workspace name.
-- `--project <PROJECT>`: Default project key. Default: `CORE`.
-
-Example:
-
-```bash
-issue-tracker workspace create --name engineering --project APP
-```
-
-### `workspace list`
-
-Lists workspaces.
+## Inspect the Workspace
 
 ```bash
 issue-tracker workspace list
+issue-tracker workspace show personal
+issue-tracker health
+issue-tracker db status
+```
+
+Add `--json` when another program will consume the output:
+
+```bash
 issue-tracker --json workspace list
 ```
 
-### `workspace show`
+## Configure Catalog Data
 
-Shows a workspace by name or id.
+The workspace config lives at `.issue-tracker/config.toml`. It defines projects, statuses, priorities, labels, and defaults.
 
-```bash
-issue-tracker workspace show <WORKSPACE>
-```
-
-Example:
-
-```bash
-issue-tracker workspace show engineering
-```
-
-## User Commands
-
-### `user create`
-
-Creates a human user in a workspace.
-
-```bash
-issue-tracker user create --workspace <WORKSPACE> --handle <HANDLE> --name <NAME> [OPTIONS]
-```
-
-Options:
-
-- `--handle <HANDLE>`: Stable user handle.
-- `--name <NAME>`: Human-readable display name.
-- `--workspace <WORKSPACE>`: Required workspace name or id.
-
-Example:
-
-```bash
-issue-tracker user create --workspace personal --handle alice --name "Alice Kim"
-```
-
-### `user list`
-
-Lists users in a workspace.
-
-```bash
-issue-tracker user list --workspace <WORKSPACE>
-```
-
-### `user show`
-
-Shows one user by handle.
-
-```bash
-issue-tracker user show <HANDLE> --workspace <WORKSPACE>
-```
-
-### `user disable`
-
-Disables one user by handle.
-
-```bash
-issue-tracker user disable <HANDLE> --workspace <WORKSPACE>
-```
-
-## Config Commands
-
-### `config validate`
-
-Validates the workspace configuration file.
+Validate it before applying changes:
 
 ```bash
 issue-tracker config validate
-issue-tracker --json config validate
+issue-tracker config apply --workspace personal --dry-run
+issue-tracker config apply --workspace personal
 ```
 
-### `config apply`
-
-Applies configuration-defined workspace resources.
-
-```bash
-issue-tracker config apply --workspace <WORKSPACE> [--dry-run]
-```
-
-Options:
-
-- `--workspace <WORKSPACE>`: Required workspace name or id.
-- `--dry-run`: Show the planned configuration changes without writing them.
-
-### `config export`
-
-Prints the current workspace configuration as TOML, or JSON with `--json`.
+Export the current config:
 
 ```bash
 issue-tracker config export
 issue-tracker --json config export
 ```
 
-## Actor Commands
+## Create People and Actors
 
-Actors represent humans, agents, services, and system identities that perform tracked mutations.
-
-### `actor create`
-
-Creates an actor.
+Users represent human people. Actors represent the identities that perform mutations.
 
 ```bash
-issue-tracker actor create --workspace <WORKSPACE> --kind <KIND> --handle <HANDLE> --name <NAME> [OPTIONS]
+issue-tracker user create \
+  --workspace personal \
+  --handle alice \
+  --name "Alice Kim"
+
+issue-tracker actor create \
+  --workspace personal \
+  --kind human \
+  --handle alice \
+  --name "Alice Kim" \
+  --user alice
 ```
 
-Options:
-
-- `--kind <KIND>`: Actor kind. One of `human`, `agent`, `service`, `system`.
-- `--handle <HANDLE>`: Stable actor handle used in tokens and audit events.
-- `--name <NAME>`: Human-readable display name.
-- `--user <USER>`: Optional user handle to associate with this actor.
-- `--workspace <WORKSPACE>`: Required workspace name or id.
-
-Example:
+Create a service actor for automation:
 
 ```bash
-issue-tracker actor create --workspace personal --kind service --handle ci-bot --name "CI Bot"
+issue-tracker actor create \
+  --workspace personal \
+  --kind service \
+  --handle ci-bot \
+  --name "CI Bot"
 ```
 
-### `actor list`
-
-Lists actors in the current workspace.
+Grant roles at the workspace or project level:
 
 ```bash
-issue-tracker actor list --workspace <WORKSPACE>
-issue-tracker --json actor list --workspace <WORKSPACE>
+issue-tracker actor set-role \
+  --workspace personal \
+  --handle ci-bot \
+  --role member
+
+issue-tracker actor set-role \
+  --workspace personal \
+  --handle alice \
+  --role maintainer \
+  --project CORE
 ```
 
-### `actor show`
+## Issue Tokens
 
-Shows one actor by handle.
-
-```bash
-issue-tracker actor show <HANDLE> --workspace <WORKSPACE>
-```
-
-### `actor disable`
-
-Disables one actor by handle.
+Create scoped bearer tokens for HTTP API and MCP clients. The raw token is shown only once, at creation time.
 
 ```bash
-issue-tracker actor disable <HANDLE> --workspace <WORKSPACE>
-```
-
-### `actor set-role`
-
-Assigns a role to an actor for a workspace or project.
-
-```bash
-issue-tracker actor set-role --workspace <WORKSPACE> --handle <HANDLE> --role <ROLE> [OPTIONS]
-```
-
-Options:
-
-- `--handle <HANDLE>`: Actor handle.
-- `--role <ROLE>`: Role name to assign.
-- `--project <PROJECT>`: Optional project key or id for project-scoped membership.
-- `--workspace <WORKSPACE>`: Required workspace name or id.
-
-Example:
-
-```bash
-issue-tracker actor set-role --workspace personal --handle ci-bot --role maintainer --project CORE
-```
-
-## Token Commands
-
-### `token create`
-
-Creates a scoped token for an actor. The raw token is only printed once at creation time.
-
-```bash
-issue-tracker token create --workspace <WORKSPACE> --actor <ACTOR> [OPTIONS]
-```
-
-Options:
-
-- `--actor <ACTOR>`: Actor handle that will own the token.
-- `--name <NAME>`: Token display name. Default: `default`.
-- `--scope <SCOPE>`: Permission scope. Repeat this flag to add multiple scopes.
-- `--project <PROJECT>`: Project key or id. Repeat this flag to limit the token to multiple projects.
-- `--expires-in <DURATION>`: Expiration duration, such as `30d`, `12h`, or `3600s`.
-- `--workspace <WORKSPACE>`: Required workspace name or id.
-
-Example:
-
-```bash
-issue-tracker token create \
+issue-tracker --json token create \
   --workspace personal \
   --actor ci-bot \
   --name ci \
   --scope issue:read \
   --scope issue:create \
-  --project CORE \
+  --scope issue:update \
   --expires-in 30d
 ```
 
-### `token list`
-
-Lists token metadata. It does not print raw token secrets.
+Limit a token to one or more projects:
 
 ```bash
-issue-tracker token list --workspace <WORKSPACE>
-issue-tracker --json token list --workspace <WORKSPACE>
+issue-tracker --json token create \
+  --workspace personal \
+  --actor ci-bot \
+  --name core-only \
+  --scope issue:read \
+  --scope issue:create \
+  --project CORE
 ```
 
-### `token revoke`
-
-Revokes a token by id.
+List and revoke tokens:
 
 ```bash
-issue-tracker token revoke <TOKEN_ID> --workspace <WORKSPACE>
+issue-tracker token list --workspace personal
+issue-tracker token revoke --workspace personal <TOKEN_ID>
 ```
 
-## Database Commands
+## Run the Server
 
-### `db status`
-
-Prints database table counts.
+The same server exposes the REST API and MCP:
 
 ```bash
-issue-tracker db status
-issue-tracker --json db status
+issue-tracker serve --addr 127.0.0.1:8787
 ```
 
-### `db migrate`
+Endpoints:
 
-Runs pending database migrations.
+- REST API: `http://127.0.0.1:8787/api/v1/...`
+- MCP: `http://127.0.0.1:8787/mcp`
+
+When binding outside localhost, require bearer-token authentication:
 
 ```bash
-issue-tracker db migrate
+issue-tracker serve --addr 0.0.0.0:8787 --require-token
 ```
 
-## Import Commands
+## Import Issues
 
-### `import preview`
-
-Validates and summarizes an import file without importing issues.
+Preview a JSONL or CSV file first:
 
 ```bash
-issue-tracker import preview <FILE>
+issue-tracker import preview ./issues.jsonl
+issue-tracker import preview ./issues.csv
 ```
 
-The import file is JSON Lines.
-
-### `import run`
-
-Imports issues from a JSON Lines file.
+Then run the import:
 
 ```bash
-issue-tracker import run <FILE> --workspace <WORKSPACE>
+issue-tracker import run --workspace personal ./issues.jsonl
 ```
 
-## Export Commands
+JSONL rows use issue creation fields:
 
-### `export issuepack`
+```json
+{"project":"CORE","title":"Fix flaky sync","body":"Observed in CI","labels":["bug"],"priority":"p1"}
+```
 
-Exports an issuepack JSON file.
+CSV files require a `title` column and may include `project`, `body`, `priority`, `labels`, `assignee`, `external.run_id`, `external.trace_id`, `external.pr_number`, and `external.pr_url`.
+
+## Export Data
+
+Export a full issuepack directory:
 
 ```bash
-issue-tracker export issuepack --output <FILE> --workspace <WORKSPACE>
+issue-tracker export issuepack \
+  --workspace personal \
+  --output .issue-tracker/exports/personal.issuepack
 ```
 
-Example:
+Export compact issue JSONL:
 
 ```bash
-issue-tracker export issuepack --output issuepack.json --workspace personal
+issue-tracker export jsonl \
+  --workspace personal \
+  --output .issue-tracker/exports/issues.jsonl
 ```
 
-### `export jsonl`
+## Next Guides
 
-Exports issues as JSON Lines.
-
-```bash
-issue-tracker export jsonl --output <FILE> --workspace <WORKSPACE>
-```
-
-Example:
-
-```bash
-issue-tracker export jsonl --output issues.jsonl --workspace personal
-```
-
-## Help Tips
-
-Use nested help whenever you need exact options for a command:
-
-```bash
-issue-tracker --help
-issue-tracker actor --help
-issue-tracker actor create --help
-issue-tracker token create --help
-```
+- [CLI Reference](cli-reference.md): Complete command reference with all options.
+- [Codex MCP Guide](codex-mcp.md): Connect Issue Tracker MCP to Codex.

@@ -1,61 +1,68 @@
-# Codex Mac GUI에서 Issue Tracker MCP 연결하기
+# Connect Issue Tracker MCP to Codex
 
-이 문서는 로컬에서 실행 중인 Issue Tracker의 Streamable HTTP MCP endpoint를 Codex Mac GUI 앱에 연결하는 예시입니다.
+This guide shows how to connect the local Issue Tracker Streamable HTTP MCP endpoint to Codex.
 
-Issue Tracker는 MCP를 `stdio` 프로세스가 아니라 HTTP endpoint로 제공합니다. Codex에는 `--url` 방식으로 등록합니다.
+Issue Tracker exposes MCP over HTTP, not as a `stdio` child process. Register it with Codex by using a URL-based MCP server configuration.
 
-## 전제 조건
+## Prerequisites
 
-- Issue Tracker 저장소가 로컬에 checkout되어 있어야 합니다.
-- Codex CLI와 Codex Mac GUI가 같은 사용자 계정에서 실행되어야 합니다.
+- The Issue Tracker repository is checked out locally.
+- The Issue Tracker binary is built, or you can run it with `cargo run`.
+- Codex CLI and the Codex desktop app run under the same user account.
 
-## 1. Issue Tracker 빌드
+## 1. Build Issue Tracker
 
 ```bash
-cd /Users/ethan/issue-tracker
+cd /path/to/issue-tracker
 cargo build --release
 ```
 
-## 2. 워크스페이스 초기화
+Use `./target/release/issue-tracker` in the examples below. If you installed the binary on your `PATH`, you can use `issue-tracker` instead.
 
-아직 `.issue-tracker` 워크스페이스가 없다면 먼저 초기 세팅을 수행합니다.
+## 2. Initialize a Workspace
+
+If the repository does not already contain a `.issue-tracker` state directory, initialize one first.
 
 ```bash
 ./target/release/issue-tracker init --name my-workspace --project CORE
 ```
 
-이미 초기화된 저장소라면 이 단계는 건너뜁니다.
+Skip this step if the workspace has already been initialized.
 
-## 3. 서버 실행
+## 3. Run the Server
 
 ```bash
 ./target/release/issue-tracker serve --addr 127.0.0.1:8787
 ```
 
-동일한 서버가 HTTP API와 MCP를 함께 제공합니다.
+The same server exposes both APIs:
 
 - HTTP API: `http://127.0.0.1:8787/api/v1/...`
 - MCP endpoint: `http://127.0.0.1:8787/mcp`
 
-서버 프로세스는 Codex에서 MCP 도구를 사용하는 동안 계속 실행되어 있어야 합니다.
+Keep this process running while Codex is using Issue Tracker tools.
 
-## 4. Codex용 Actor 생성 (이름 변경 가능)
+## 4. Create an Actor for Codex
+
+Create a service actor that will own the MCP token.
 
 ```bash
 ./target/release/issue-tracker actor create \
+  --workspace my-workspace \
   --kind service \
   --handle codex \
   --name "Codex"
 ```
 
-이미 `codex` actor가 있다면 이 단계는 건너뜁니다.
+Skip this step if a suitable actor already exists.
 
-## 5. Issue Tracker 토큰 발급
+## 5. Issue an MCP Token
 
-Codex가 Issue Tracker 도구를 읽고 쓸 수 있도록 필요한 scope를 가진 Issue Tracker 토큰을 발급합니다. 이 토큰은 MCP 자체 인증 서버 토큰이 아니라, 도구 호출 시 actor와 scope를 판정하기 위한 애플리케이션 토큰입니다. 외부 보안 미들웨어나 OAuth/OIDC 프록시를 앞단에 둘 수 있지만, Issue Tracker 도구 권한 판정에는 이 actor/scope 정보가 필요합니다.
+Codex needs an Issue Tracker token with the scopes required by the tools you want it to use. This token is an application token used by Issue Tracker to identify the actor and authorize tool calls.
 
 ```bash
 ./target/release/issue-tracker --json token create \
+  --workspace my-workspace \
   --actor codex \
   --name codex-mcp \
   --scope issue:read \
@@ -70,12 +77,13 @@ Codex가 Issue Tracker 도구를 읽고 쓸 수 있도록 필요한 scope를 가
   --scope actor:read
 ```
 
-출력 JSON의 `token` 값을 보관합니다. 원문 토큰은 생성 시점에만 표시됩니다.
+Store the `token` value from the JSON output. The raw token is displayed only once.
 
-읽기 전용으로 연결하려면 최소 scope만 줄 수 있습니다.
+For a read-only connection, issue a smaller token:
 
 ```bash
 ./target/release/issue-tracker --json token create \
+  --workspace my-workspace \
   --actor codex \
   --name codex-mcp-readonly \
   --scope issue:read \
@@ -83,36 +91,40 @@ Codex가 Issue Tracker 도구를 읽고 쓸 수 있도록 필요한 scope를 가
   --scope project:read
 ```
 
-## 6. Codex에 MCP 서버 등록
+## 6. Register the MCP Server with Codex
 
-터미널에서 Codex CLI에 HTTP MCP 서버를 등록합니다.
+Export the token in your shell:
 
 ```bash
-export ISSUE_TRACKER_MCP_TOKEN='<발급받은 토큰>'
+export ISSUE_TRACKER_MCP_TOKEN='<issued-token>'
+```
 
+Then register the HTTP MCP server:
+
+```bash
 codex mcp add issue-tracker \
   --url http://127.0.0.1:8787/mcp \
   --bearer-token-env-var ISSUE_TRACKER_MCP_TOKEN
 ```
 
-등록 상태를 확인합니다.
+Confirm that Codex can see the server:
 
 ```bash
 codex mcp list
 codex mcp get issue-tracker
 ```
 
-## 7. Codex Mac GUI에서 환경변수 전달
+## 7. Pass the Token to the Desktop App
 
-Codex Mac GUI 앱은 터미널의 `export` 값을 자동으로 상속하지 않을 수 있습니다. GUI에서도 토큰을 읽게 하려면 macOS launch 환경변수로 등록합니다.
+Desktop apps may not inherit environment variables exported in a terminal. On macOS, set a launch environment variable and restart the Codex app:
 
 ```bash
-launchctl setenv ISSUE_TRACKER_MCP_TOKEN '<발급받은 토큰>'
+launchctl setenv ISSUE_TRACKER_MCP_TOKEN '<issued-token>'
 ```
 
-그 다음 Codex Mac GUI 앱을 완전히 종료한 뒤 다시 실행합니다.
+Fully quit and reopen Codex after setting the variable.
 
-## 연결 정보 요약
+## Connection Summary
 
 ```text
 Name: issue-tracker
@@ -120,9 +132,9 @@ URL: http://127.0.0.1:8787/mcp
 Auth: Bearer token from ISSUE_TRACKER_MCP_TOKEN
 ```
 
-## 문제 해결
+## Troubleshooting
 
-MCP 도구가 보이지 않으면 먼저 서버가 실행 중인지 확인합니다.
+If tools do not appear, first check that the Issue Tracker server is running and that the token is available in the process environment.
 
 ```bash
 curl -X POST http://127.0.0.1:8787/mcp \
@@ -132,7 +144,7 @@ curl -X POST http://127.0.0.1:8787/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
-초기화 handshake를 직접 확인하려면 `initialize`에는 MCP 클라이언트 정보를 포함해야 합니다.
+To check the MCP initialization handshake directly, include client information:
 
 ```bash
 curl -X POST http://127.0.0.1:8787/mcp \
@@ -151,12 +163,10 @@ curl -X POST http://127.0.0.1:8787/mcp \
   }'
 ```
 
-HTTP `403 Forbidden`이 나오면 Streamable HTTP transport의 `Origin` 또는 `Host` 검증에서 거절된 상태입니다.
+Common errors:
 
-HTTP `406 Not Acceptable`이 나오면 `Accept: application/json, text/event-stream` 헤더가 빠졌는지 확인합니다.
-
-JSON-RPC error의 `data.code`가 `unauthorized`이면 토큰이 잘못되었거나, 만료/폐기되었거나, GUI 환경변수에 전달되지 않은 상태입니다.
-
-JSON-RPC error의 `data.code`가 `forbidden`이면 토큰에 필요한 scope가 없거나 actor가 비활성화된 상태입니다.
-
-`Connection refused`가 나오면 Issue Tracker 서버가 실행 중이 아니거나 포트가 다릅니다.
+- `403 Forbidden`: Streamable HTTP transport rejected the `Origin` or `Host`.
+- `406 Not Acceptable`: Add `Accept: application/json, text/event-stream`.
+- JSON-RPC `data.code` is `unauthorized`: the token is invalid, expired, revoked, or missing from the environment.
+- JSON-RPC `data.code` is `forbidden`: the token is missing a required scope, or the actor is disabled.
+- `Connection refused`: the Issue Tracker server is not running, or the port is different.

@@ -35,10 +35,11 @@ $ issue-tracker serve --addr 127.0.0.1:8787
 
 동일한 서버가 HTTP API와 `POST /mcp` MCP endpoint를 함께 제공합니다.
 
-### 가이드
+## 가이드
 
-- [CLI 가이드](../guide/cli.md): 전체 명령어, 옵션, 예제 문서입니다.
-- [Codex MCP 가이드](../guide/codex-mcp.md): HTTP MCP endpoint를 Codex Mac GUI에 연결하는 방법입니다.
+- [CLI 가이드](../guide/cli.md): 설정과 일상 작업 흐름 중심의 CLI 사용 가이드입니다.
+- [CLI 레퍼런스](../guide/cli-reference.md): 모든 CLI 명령어, 옵션, 상세 사용 예시를 정리한 문서입니다.
+- [Codex MCP 가이드](../guide/codex-mcp.md): HTTP MCP endpoint를 Codex에 연결하는 방법입니다.
 
 ## API 연동
 
@@ -70,4 +71,4 @@ curl -X POST http://127.0.0.1:8787/mcp \
 
 ## 라이선스
 
-[MIT](LICENSE)
+[MIT](../../LICENSE)

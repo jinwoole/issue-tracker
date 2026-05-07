@@ -1,5 +1,8 @@
 # Issue Tracker
 
+[![Version](https://img.shields.io/badge/version-0.1.0-blue)](#)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 **Issue Tracker is a local-first single-binary issue system for AI agents and automation.**
 
 [📖 한국어](docs/ko/README.md)
@@ -35,10 +38,11 @@ $ issue-tracker serve --addr 127.0.0.1:8787
 
 The same server exposes both the HTTP API and MCP at `POST /mcp`.
 
-### Guides
+## Guides
 
-- [CLI Guide](docs/guide/cli.md): Full command reference with options and examples.
-- [Codex MCP Guide](docs/guide/codex-mcp.md): Connect the HTTP MCP endpoint to Codex Mac GUI.
+- [CLI Guide](docs/guide/cli.md): Workflow-oriented setup and daily operation guide.
+- [CLI Reference](docs/guide/cli-reference.md): Complete command reference with every CLI command, option, and example usage.
+- [Codex MCP Guide](docs/guide/codex-mcp.md): Connect the HTTP MCP endpoint to Codex.
 
 ## API Usage
 
