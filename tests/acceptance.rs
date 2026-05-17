@@ -1195,6 +1195,7 @@ async fn serve_exposes_http_mcp_and_returns_json_rpc_errors() {
         &[
             "issue:read",
             "issue:create",
+            "issue:update",
             "issue:comment",
             "issue:status",
             "event:read",
@@ -1276,7 +1277,14 @@ async fn serve_exposes_http_mcp_and_returns_json_rpc_errors() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     assert!(tool_names.contains(&"actor.me"));
+    assert!(tool_names.contains(&"issue.search"));
+    assert!(tool_names.contains(&"issue.get"));
     assert!(tool_names.contains(&"issue.create"));
+    assert!(tool_names.contains(&"issue.update"));
+    assert!(tool_names.contains(&"issue.change_status"));
+    assert!(tool_names.contains(&"issue.comment"));
+    assert!(tool_names.contains(&"issue.set_external"));
+    assert!(!tool_names.contains(&"issue.events"));
     assert!(response["result"]["tools"]
         .as_array()
         .unwrap()
@@ -1361,6 +1369,10 @@ async fn serve_exposes_http_mcp_and_returns_json_rpc_errors() {
     assert!(reader_tools.contains(&"issue.search"));
     assert!(reader_tools.contains(&"issue.get"));
     assert!(!reader_tools.contains(&"issue.create"));
+    assert!(!reader_tools.contains(&"issue.update"));
+    assert!(!reader_tools.contains(&"issue.change_status"));
+    assert!(!reader_tools.contains(&"issue.comment"));
+    assert!(!reader_tools.contains(&"issue.set_external"));
 
     let (_, response) = mcp_post(
         &client,
@@ -1383,6 +1395,41 @@ async fn serve_exposes_http_mcp_and_returns_json_rpc_errors() {
         .as_str()
         .unwrap()
         .contains("CORE-1"));
+
+    let (_, event_denied) = mcp_post(
+        &client,
+        &base,
+        &reader,
+        json!({"jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": {"name": "issue.get", "arguments": {"key": "CORE-1", "include_events": true}}}),
+    )
+    .await;
+    assert_eq!(event_denied["error"]["data"]["code"], "forbidden");
+    assert_eq!(event_denied["error"]["data"]["required"], "event:read");
+
+    let (_, updated) = mcp_post(
+        &client,
+        &base,
+        &worker,
+        json!({"jsonrpc": "2.0", "id": 17, "method": "tools/call", "params": {"name": "issue.update", "arguments": {"key": "CORE-1", "title": "MCP issue updated", "body": "Updated through MCP", "priority": "p1", "metadata": {"loop": "acceptance"}}}}),
+    )
+    .await;
+    assert_eq!(
+        updated["result"]["structuredContent"]["title"],
+        "MCP issue updated"
+    );
+    assert_eq!(updated["result"]["structuredContent"]["priority"], "p1");
+
+    let (_, external) = mcp_post(
+        &client,
+        &base,
+        &worker,
+        json!({"jsonrpc": "2.0", "id": 18, "method": "tools/call", "params": {"name": "issue.set_external", "arguments": {"key": "CORE-1", "run_id": "run-123", "url": "https://example.invalid/run/123"}}}),
+    )
+    .await;
+    assert_eq!(
+        external["result"]["structuredContent"]["external"]["run_id"],
+        "run-123"
+    );
 
     let (_, comment) = mcp_post(
         &client,
@@ -1414,14 +1461,32 @@ async fn serve_exposes_http_mcp_and_returns_json_rpc_errors() {
     .await;
     assert_eq!(issue["result"]["structuredContent"]["key"], "CORE-1");
     assert_eq!(
+        issue["result"]["structuredContent"]["title"],
+        "MCP issue updated"
+    );
+    assert_eq!(
+        issue["result"]["structuredContent"]["external"]["run_id"],
+        "run-123"
+    );
+    assert_eq!(
         issue["result"]["structuredContent"]["comments"]["items"][0]["body"],
         "MCP comment"
     );
-    assert!(issue["result"]["structuredContent"]["events"]["items"]
+    let audit_events = issue["result"]["structuredContent"]["events"]["items"]
         .as_array()
-        .unwrap()
-        .iter()
-        .any(|event| event["action"] == "issue.status_changed"));
+        .unwrap();
+    for action in [
+        "issue.created",
+        "issue.updated",
+        "issue.external_updated",
+        "comment.created",
+        "issue.status_changed",
+    ] {
+        assert!(
+            audit_events.iter().any(|event| event["action"] == action),
+            "missing audit event {action}"
+        );
+    }
 
     let (_, search) = mcp_post(
         &client,

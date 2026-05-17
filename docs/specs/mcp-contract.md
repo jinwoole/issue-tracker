@@ -123,6 +123,30 @@ Expected response shape for a full issue-maintainer token:
 
 A read-only token with only `issue:read` should still see `actor.me`, `issue.search`, and `issue.get`, but must not see or successfully call write tools such as `issue.create`.
 
+## Canonical issue-agent loop
+
+Sprint 002's canonical MCP issue workflow is:
+
+```text
+actor.me
+  -> issue.search
+  -> issue.get
+  -> issue.create
+  -> issue.update or issue.change_status
+  -> issue.comment
+  -> issue.set_external where applicable
+  -> issue.get({"key":"CORE-1","include_events":true}) for audit inspection
+```
+
+Audit inspection is intentionally part of `issue.get`, not a separate tool:
+
+- `issue.get` requires `issue:read` for normal issue details.
+- `issue.get` with `include_events: true` additionally requires `event:read`; without that scope the call fails with a JSON-RPC `forbidden` error naming `event:read`.
+- The response includes `events.items` with the same append-only event views as the HTTP event listing path, filtered by project allowlist.
+- Sprint 002 does **not** define or advertise an `issue.events` MCP tool.
+
+The secondary MCP resource path for audit inspection is `resources/read` on `issue-tracker://issue/{key}/events`. It also requires `issue:read` plus `event:read` and uses the same project allowlist checks. Clients should prefer `issue.get(include_events=true)` when they are already reading the issue and use the resource path when operating through MCP resource reads.
+
 ## Error shapes
 
 MCP errors are JSON-RPC errors. Clients should key on `error.data.code` first, then `error.code`/`error.message` for display.
