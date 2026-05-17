@@ -12,6 +12,30 @@ Operator coordinates. Subagents execute bounded role work.
 
 Operator may do small glue edits and final verification, but Sprint-scale implementation should be delegated into explicit role packets whenever the work can be bounded and verified.
 
+## Hermes runtime setup
+
+Sprint 002 expects Hermes itself to be configured, not just repo docs.
+
+Current runtime assumptions:
+
+- Hermes delegation is enabled through the `delegation` toolset.
+- `delegation.max_concurrent_children` is `3`.
+- `delegation.max_spawn_depth` is `1`, keeping the team flat under Operator.
+- `delegation.orchestrator_enabled` is `true`, but nested delegation remains bounded by max spawn depth.
+- `delegation.max_iterations` is `80` for non-trivial role packets.
+- `delegation.child_timeout_seconds` is `1800` so bounded implementation/review packets have enough time.
+- Kanban board `issue-tracker-sprint-002` is the Sprint 002 board.
+- Existing Hermes profiles are available for role-shaped work: `pm`, `architect`, `builder`, `reviewer`, `growth`, and `release`.
+
+If these drift, Operator should check with:
+
+```bash
+hermes config show
+hermes profile list
+hermes kanban boards list
+hermes kanban assignees
+```
+
 ## Hermes subagent constraints
 
 Hermes subagents are useful but not equivalent to independent long-lived employees:
