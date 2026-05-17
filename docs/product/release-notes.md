@@ -1,5 +1,35 @@
 # Release Notes
 
+## Sprint 002
+
+Sprint 002 hardens the core MCP agent loop: an MCP-capable coding agent can connect to local Issue Tracker, discover scoped issue tools, create/update/comment/change status, and inspect the append-only audit trail with `issue.get({"include_events": true})`.
+
+### User-visible changes
+
+- README now leads with the target user, local-first/MCP-native promise, trust story, and pre-v0.1 boundaries.
+- The five-minute MCP quickstart includes copy-pasteable build/start/token/discovery steps plus a first agent prompt for the create-update-comment-audit loop.
+- Korean README parity now reflects the same activation story and safe token examples.
+- MCP `tools/list` metadata is release-checked for exact `_meta.requiredScope` values.
+- `issue-tracker://issue/{key}/events` resource-template discovery requires both `issue:read` and `event:read`.
+- Release smoke now exercises the MCP issue-agent loop and verifies the resulting append-only events.
+
+### Release checks
+
+Before publishing a release, run:
+
+```bash
+scripts/release-check.sh
+```
+
+The release check covers formatting, clippy, tests, docs presence, README links, release notes sections, malformed bearer-token examples, fresh-state initialization, HTTP auth, MCP `initialize`, scoped `tools/list`, read-only tool filtering, forbidden write calls, unauthorized MCP failure, MCP create/update/comment/status/get-with-events, and event attribution.
+
+### Known gaps
+
+- Exact Claude Code HTTP MCP command syntax varies by Claude Code version, so the docs state the required transport, URL, and header contract rather than pinning one CLI form.
+- There is no hosted control plane, web UI, multi-node sync, or broad project-management surface in the v0.1 wedge.
+- Release binaries and package-manager install paths are not documented yet; the current quickstart uses `cargo build --release`.
+- Import/export interoperability is present at the CLI level, but there is not yet a polished migration guide from GitHub Issues, Linear, Jira, or markdown task files.
+
 ## Sprint 001
 
 Sprint 001 is the v0.1 wedge: a local-first, single-binary issue system that agents can use through CLI, HTTP, and Streamable HTTP MCP without bypassing actor attribution or scoped authorization.

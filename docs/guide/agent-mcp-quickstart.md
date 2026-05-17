@@ -112,6 +112,12 @@ Expected result: HTTP 200 with a JSON-RPC `result.tools` array. You should see `
 
 If this curl fails, fix the server, token, or headers before debugging the MCP client.
 
+After connecting a client, use a first prompt like:
+
+> Use Issue Tracker MCP to identify yourself, search CORE issues, create a test issue, update its body, add a short comment, change its status to done, then fetch it with `include_events: true` so I can verify the audit trail.
+
+The canonical local audit path is `issue.get({"include_events": true})`; it requires `event:read`. Sprint 002 does not define a separate `issue.events` MCP tool.
+
 ## 6. Connect Hermes Agent
 
 Add an HTTP MCP server to your local Hermes config, then restart Hermes so tool discovery reruns:

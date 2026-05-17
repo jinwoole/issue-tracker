@@ -1,6 +1,6 @@
 # Issue Tracker
 
-[![Version](https://img.shields.io/badge/version-0.1.0-blue)](#)
+[![Status](https://img.shields.io/badge/status-pre--v0.1-orange)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 **Issue Tracker is a local-first, single-binary, MCP-native issue system for AI agents and automation.**
@@ -26,7 +26,7 @@ From a clean machine or repo, the target workflow is:
 3. Create scoped actors for humans, services, and agents.
 4. Start the HTTP server.
 5. Point Hermes, Codex, Claude Code, or another MCP client at `POST /mcp`.
-6. Let agents create, read, update, comment on, link, and audit issues with every mutation recorded as an event.
+6. Let agents create, read, update, comment on, attach external references where scoped, and inspect audit events with every mutation recorded as an event.
 
 The goal is a five-minute path from zero to an MCP-connected, permissioned, auditable issue backend.
 
@@ -80,6 +80,12 @@ curl -fsS -X POST http://127.0.0.1:8787/mcp \
 ```
 
 Expected result: HTTP 200 with a JSON-RPC `result.tools` array containing `actor.me`, `issue.search`, `issue.get`, and write tools allowed by your token scopes.
+
+Then ask your MCP client:
+
+> Use the Issue Tracker tools to identify yourself, search CORE issues, create one test issue, update it, add a comment, then fetch it with `include_events: true` so I can verify the local audit trail.
+
+The canonical audit path is `issue.get({"include_events": true})`; it requires `event:read`. Sprint 002 does not define a separate `issue.events` MCP tool.
 
 Next, connect your agent client:
 
@@ -177,7 +183,7 @@ issue-tracker token create --workspace my-workspace --actor ci-bot --scope issue
 
 ```bash
 curl -X POST http://127.0.0.1:8787/api/v1/workspaces/my-workspace/issues \
-  -H "Authorization: Bearer $ISSUE_TRACKER_TOKEN" \
+  -H "Authorization: Bearer $ISSUE_TRACKER_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"title": "Test Issue", "body": "Description"}'
 ```
@@ -186,7 +192,7 @@ curl -X POST http://127.0.0.1:8787/api/v1/workspaces/my-workspace/issues \
 
 ```bash
 curl -X POST http://127.0.0.1:8787/mcp \
-  -H "Authorization: Bearer $ISSUE_TRACKER_TOKEN" \
+  -H "Authorization: Bearer $ISSUE_TRACKER_MCP_TOKEN" \
   -H "Accept: application/json, text/event-stream" \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
