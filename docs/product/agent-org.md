@@ -129,10 +129,16 @@ Handoff:
 Do not:
 ```
 
-## Subagent policy
+## Hermes subagent policy
+
+Use `docs/product/hermes-subagent-operating-model.md` as the explicit runtime contract for Hermes `delegate_task` work.
+
+Default rule: Operator coordinates; Hermes subagents execute bounded role packets.
 
 Use subagents when the work is independent and bounded:
 
+- architecture/contract audits,
+- implementation packets with narrow allowed files,
 - independent review lanes,
 - security/auth matrix checks,
 - docs accuracy checks,
@@ -144,10 +150,10 @@ Avoid subagents for:
 - final release gates,
 - git commit or push,
 - tasks requiring user decisions,
-- small single-file edits,
+- tiny single-file edits where delegation overhead is larger than the work,
 - heavyweight Rust builds/tests that contend on shared `target/`.
 
-`delegate_task` is best for short independent checks. Hermes profile workers are best when role identity matters. Kanban tasks are best for sprint-scale work with dependencies. Operator direct execution is required for final verification and external side effects.
+`delegate_task` is the default execution mechanism for Sprint-scale role work. Hermes profile workers are useful when persistent role identity matters. Kanban tasks are best for sprint-scale dependency tracking. Operator direct execution is required for final verification and external side effects.
 
 ## Release fan-in rule
 

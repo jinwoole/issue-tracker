@@ -65,6 +65,8 @@ These decisions are fixed for this sprint unless Lee changes them:
 
 5. **Agent org model is official**
    - `docs/product/agent-org.md` is part of the repo and should guide role boundaries.
+   - `docs/product/hermes-subagent-operating-model.md` is the Sprint 002 execution contract for Hermes `delegate_task` fan-out/fan-in.
+   - Operator should delegate bounded Sprint2 work packets to role subagents, then verify results before commit/report.
 
 ## Definition of done
 
