@@ -104,9 +104,9 @@ There is no separate `issue.events` MCP tool. Use `issue.get({"include_events": 
 
 ## Connect an agent client
 
-- **Hermes Agent:** add an HTTP MCP server in `~/.hermes/config.yaml` with `url: "http://127.0.0.1:8787/mcp"` and an `Authorization: Bearer YOUR_TOKEN` header, then restart Hermes.
+- **Hermes Agent:** add an HTTP MCP server in `~/.hermes/config.yaml` with `url: "http://127.0.0.1:8787/mcp"` and an `Authorization: Bearer $ISSUE_TRACKER_MCP_TOKEN` header, then restart Hermes.
 - **Codex:** run `codex mcp add issue-tracker --url http://127.0.0.1:8787/mcp --bearer-token-env-var ISSUE_TRACKER_MCP_TOKEN`.
-- **Claude Code or another MCP client:** configure Streamable HTTP/HTTP transport to `http://127.0.0.1:8787/mcp` and send `Authorization: Bearer YOUR_TOKEN` on each request.
+- **Claude Code or another MCP client:** configure Streamable HTTP/HTTP transport to `http://127.0.0.1:8787/mcp` and send an `Authorization: Bearer $ISSUE_TRACKER_MCP_TOKEN` header on each request.
 
 For the full setup, see [Five-minute MCP quickstart for agent clients](docs/guide/agent-mcp-quickstart.md).
 

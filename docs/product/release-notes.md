@@ -12,6 +12,11 @@ Sprint 003 rewrites the main onboarding path for potential users: the README now
 - CLI help/reference text now matches token expiry units, JSONL/CSV import, and issuepack directory export behavior.
 - The README quickstart was smoke-tested from a fresh temporary checkout through MCP `tools/list`.
 
+### Release decision
+
+- v0.1 ships with the source-build quickstart as the supported install path.
+- Binary distribution and package-manager install paths are explicitly post-v0.1 work.
+
 ### Known gaps
 
 - There is still no v0.1 tag, binary package, hosted control plane, web UI, or package-manager install path.
