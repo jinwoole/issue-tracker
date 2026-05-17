@@ -33,7 +33,8 @@ path = sys.argv[1]
 expr = sys.argv[2]
 with open(path) as f:
     data = json.load(f)
-if not eval(expr, {"__builtins__": {}}, {"data": data, "any": any, "all": all, "isinstance": isinstance, "len": len, "str": str}):
+env = {"__builtins__": {}, "data": data, "any": any, "all": all, "isinstance": isinstance, "len": len, "str": str}
+if not eval(expr, env, env):
     raise SystemExit(f"assertion failed for {path}: {expr}\n{json.dumps(data, indent=2)[:4000]}")
 PY
 }
@@ -88,9 +89,9 @@ for phrase in ["Sprint 001", "User-visible changes", "Known gaps"]:
     if phrase not in release_notes:
         raise SystemExit(f"release notes missing required section/content: {phrase}")
 
-for path in ["README.md", "docs/guide/codex-mcp.md", "docs/specs/mcp-contract.md"]:
+for path in ["README.md", "docs/guide/agent-mcp-quickstart.md", "docs/guide/codex-mcp.md", "docs/specs/mcp-contract.md"]:
     text = Path(path).read_text()
-    if 'Authorization: Bearer *** \\' in text or 'Authorization: Bearer *** on every request' in text:
+    if 'Bearer ***' in text or 'Bearer $ISSUE...KEN' in text:
         raise SystemExit(f"malformed bearer-token example in {path}")
 PY
 
@@ -127,6 +128,7 @@ log "create smoke actors and tokens"
   --scope issue:comment \
   --scope issue:status \
   --scope event:read \
+  --scope external:write \
   --scope project:read \
   --scope config:read \
   --scope actor:read >"$TMP/token-smoke.json"
@@ -197,6 +199,7 @@ curl -fsS \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
   "$BASE/mcp" >"$TMP/mcp-tools.json"
 json_assert "$TMP/mcp-tools.json" 'any(t["name"] == "actor.me" for t in data["result"]["tools"]) and any(t["name"] == "issue.create" and t.get("_meta", {}).get("requiredScope") == "issue:create" for t in data["result"]["tools"])'
+json_assert "$TMP/mcp-tools.json" 'all(any(t["name"] == name and t.get("_meta", {}).get("requiredScope") == scope for t in data["result"]["tools"]) for name, scope in [("actor.me", "authenticated"), ("issue.search", "issue:read"), ("issue.get", "issue:read"), ("issue.create", "issue:create"), ("issue.update", "issue:update"), ("issue.change_status", "issue:status"), ("issue.comment", "issue:comment"), ("issue.set_external", "external:write")])'
 
 log "MCP read-only token filters write tools and denies write calls"
 curl -fsS \
@@ -215,29 +218,46 @@ curl -fsS \
   "$BASE/mcp" >"$TMP/mcp-readonly-denied.json"
 json_assert "$TMP/mcp-readonly-denied.json" 'data["error"]["data"]["code"] == "forbidden"'
 
-log "representative HTTP issue flow emits append-only events"
+log "MCP issue-agent loop emits append-only events"
 curl -fsS \
   -H "$AUTH_HEADER_NAME: $AUTH_HEADER_VALUE" \
+  -H "Accept: application/json, text/event-stream" \
   -H "Content-Type: application/json" \
-  -d '{"project":"CORE","title":"Release smoke issue","labels":["smoke"]}' \
-  "$BASE/api/v1/workspaces/smoke/issues" >"$TMP/issue-create.json"
-json_assert "$TMP/issue-create.json" 'data["key"] == "CORE-1" and data["reporter"]["handle"] == "smoke-agent"'
+  -d '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"issue.create","arguments":{"project":"CORE","title":"Release smoke issue","labels":["smoke"]}}}' \
+  "$BASE/mcp" >"$TMP/mcp-issue-create.json"
+json_assert "$TMP/mcp-issue-create.json" 'data["result"]["structuredContent"]["key"] == "CORE-1" and data["result"]["structuredContent"]["reporter"]["handle"] == "smoke-agent"'
 curl -fsS \
   -H "$AUTH_HEADER_NAME: $AUTH_HEADER_VALUE" \
+  -H "Accept: application/json, text/event-stream" \
   -H "Content-Type: application/json" \
-  -d '{"body":"Release smoke comment"}' \
-  "$BASE/api/v1/workspaces/smoke/issues/CORE-1/comments" >"$TMP/issue-comment.json"
-json_assert "$TMP/issue-comment.json" 'data["body"] == "Release smoke comment" and data["author"]["handle"] == "smoke-agent"'
+  -d '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"issue.update","arguments":{"key":"CORE-1","body":"Updated through release-check MCP"}}}' \
+  "$BASE/mcp" >"$TMP/mcp-issue-update.json"
+json_assert "$TMP/mcp-issue-update.json" 'data["result"]["structuredContent"]["body"] == "Updated through release-check MCP"'
 curl -fsS \
   -H "$AUTH_HEADER_NAME: $AUTH_HEADER_VALUE" \
+  -H "Accept: application/json, text/event-stream" \
   -H "Content-Type: application/json" \
-  -d '{"status":"done","reason":"release check"}' \
-  "$BASE/api/v1/workspaces/smoke/issues/CORE-1/status" >"$TMP/issue-status.json"
-json_assert "$TMP/issue-status.json" 'data["status"] == "done" and isinstance(data["closed_at"], str)'
+  -d '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"issue.comment","arguments":{"key":"CORE-1","body":"Release smoke comment"}}}' \
+  "$BASE/mcp" >"$TMP/mcp-issue-comment.json"
+json_assert "$TMP/mcp-issue-comment.json" 'data["result"]["structuredContent"]["body"] == "Release smoke comment" and data["result"]["structuredContent"]["author"]["handle"] == "smoke-agent"'
+curl -fsS \
+  -H "$AUTH_HEADER_NAME: $AUTH_HEADER_VALUE" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"issue.change_status","arguments":{"key":"CORE-1","status":"done","reason":"release check"}}}' \
+  "$BASE/mcp" >"$TMP/mcp-issue-status.json"
+json_assert "$TMP/mcp-issue-status.json" 'data["result"]["structuredContent"]["status"] == "done" and isinstance(data["result"]["structuredContent"]["closed_at"], str)'
+curl -fsS \
+  -H "$AUTH_HEADER_NAME: $AUTH_HEADER_VALUE" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"issue.get","arguments":{"key":"CORE-1","include_comments":true,"include_events":true}}}' \
+  "$BASE/mcp" >"$TMP/mcp-issue-get-events.json"
+json_assert "$TMP/mcp-issue-get-events.json" 'data["result"]["structuredContent"]["comments"]["items"][0]["body"] == "Release smoke comment" and len(data["result"]["structuredContent"]["events"]["items"]) == 4 and all(e["actor"]["handle"] == "smoke-agent" for e in data["result"]["structuredContent"]["events"]["items"]) and any(e["action"] == "issue.created" for e in data["result"]["structuredContent"]["events"]["items"]) and any(e["action"] == "issue.updated" for e in data["result"]["structuredContent"]["events"]["items"]) and any(e["action"] == "comment.created" for e in data["result"]["structuredContent"]["events"]["items"]) and any(e["action"] == "issue.status_changed" for e in data["result"]["structuredContent"]["events"]["items"])'
 curl -fsS \
   -H "$AUTH_HEADER_NAME: $AUTH_HEADER_VALUE" \
   "$BASE/api/v1/workspaces/smoke/issues/CORE-1/events" >"$TMP/issue-events.json"
-json_assert "$TMP/issue-events.json" 'len(data["items"]) == 3 and all(e["actor"]["handle"] == "smoke-agent" for e in data["items"]) and any(e["action"] == "issue.created" for e in data["items"]) and any(e["action"] == "comment.created" for e in data["items"]) and any(e["action"] == "issue.status_changed" for e in data["items"])'
+json_assert "$TMP/issue-events.json" 'len(data["items"]) == 4 and all(e["actor"]["handle"] == "smoke-agent" for e in data["items"])'
 
 log "unauthorized HTTP and MCP requests fail closed"
 if curl -fsS "$BASE/api/v1/auth/me" >"$TMP/unauthorized-http.json" 2>"$TMP/unauthorized-http.err"; then

@@ -441,7 +441,7 @@ fn mcp_resource_templates(ctx: &AuthContext) -> Vec<ResourceTemplate> {
             "issue comments",
         ));
     }
-    if ensure_scope(ctx, "event:read").is_ok() {
+    if ensure_scope(ctx, "issue:read").is_ok() && ensure_scope(ctx, "event:read").is_ok() {
         templates.push(mcp_resource_template(
             "issue-tracker://issue/{key}/events",
             "issue events",

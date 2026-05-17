@@ -1189,6 +1189,7 @@ async fn serve_exposes_http_mcp_and_returns_json_rpc_errors() {
     init_workspace(&workspace);
     create_actor(&workspace, "worker");
     create_actor(&workspace, "reader");
+    create_actor(&workspace, "event-reader");
     let worker = create_token(
         &workspace,
         "worker",
@@ -1204,6 +1205,7 @@ async fn serve_exposes_http_mcp_and_returns_json_rpc_errors() {
         &["CORE"],
     );
     let reader = create_token(&workspace, "reader", &["issue:read"], &["CORE"]);
+    let event_reader = create_token(&workspace, "event-reader", &["event:read"], &["CORE"]);
 
     let port = free_port();
     let addr = format!("127.0.0.1:{port}");
@@ -1290,6 +1292,29 @@ async fn serve_exposes_http_mcp_and_returns_json_rpc_errors() {
         .unwrap()
         .iter()
         .all(|tool| tool["_meta"]["requiredScope"].is_string()));
+    let required_scopes = response["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| {
+            (
+                tool["name"].as_str().unwrap(),
+                tool["_meta"]["requiredScope"].as_str().unwrap(),
+            )
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    for (tool, scope) in [
+        ("actor.me", "authenticated"),
+        ("issue.search", "issue:read"),
+        ("issue.get", "issue:read"),
+        ("issue.create", "issue:create"),
+        ("issue.update", "issue:update"),
+        ("issue.change_status", "issue:status"),
+        ("issue.comment", "issue:comment"),
+        ("issue.set_external", "external:write"),
+    ] {
+        assert_eq!(required_scopes.get(tool), Some(&scope));
+    }
     let create_tool = response["result"]["tools"]
         .as_array()
         .unwrap()
@@ -1352,6 +1377,31 @@ async fn serve_exposes_http_mcp_and_returns_json_rpc_errors() {
     let me_resource_json: Value = serde_json::from_str(me_text).unwrap();
     assert_eq!(me_resource_json["actor"]["handle"], "reader");
 
+    let (_, worker_templates) = mcp_post(
+        &client,
+        &base,
+        &worker,
+        json!({"jsonrpc": "2.0", "id": 20, "method": "resources/templates/list", "params": {}}),
+    )
+    .await;
+    assert!(worker_templates["result"]["resourceTemplates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|template| template["uriTemplate"] == "issue-tracker://issue/{key}/events"));
+    let (_, event_only_templates) = mcp_post(
+        &client,
+        &base,
+        &event_reader,
+        json!({"jsonrpc": "2.0", "id": 21, "method": "resources/templates/list", "params": {}}),
+    )
+    .await;
+    assert!(!event_only_templates["result"]["resourceTemplates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|template| template["uriTemplate"] == "issue-tracker://issue/{key}/events"));
+
     let (_, response) = mcp_post(
         &client,
         &base,
@@ -1382,6 +1432,21 @@ async fn serve_exposes_http_mcp_and_returns_json_rpc_errors() {
     )
     .await;
     assert_eq!(response["error"]["data"]["code"], "forbidden");
+
+    let denied_search: Value = client
+        .get(format!(
+            "{base}/api/v1/workspaces/personal/issues?project=CORE&q=Denied"
+        ))
+        .bearer_auth(&reader)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(denied_search["items"].as_array().unwrap().is_empty());
 
     let (_, created) = mcp_post(
         &client,
@@ -2130,6 +2195,18 @@ async fn http_mcp_rejects_disabled_revoked_and_expired_tokens() {
         disabled_http["error"]["details"]["actor"]["status"],
         "disabled"
     );
+
+    for token in [&revoked, &expired] {
+        let response = client
+            .get(format!("{base}/api/v1/auth/me"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "unauthorized");
+    }
 
     for (token, expected_code) in [
         (&disabled, "forbidden"),
