@@ -207,5 +207,6 @@ issue-tracker export jsonl \
 
 ## Next Guides
 
+- [Five-minute MCP quickstart](agent-mcp-quickstart.md): Connect Hermes, Codex, Claude Code, or another MCP client.
 - [CLI Reference](cli-reference.md): Complete command reference with all options.
 - [Codex MCP Guide](codex-mcp.md): Connect Issue Tracker MCP to Codex.

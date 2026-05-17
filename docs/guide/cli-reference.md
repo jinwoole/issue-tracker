@@ -400,7 +400,7 @@ issue-tracker --json token create \
 Use the returned token with HTTP or MCP:
 
 ```bash
-curl -H "Authorization: Bearer <TOKEN>" http://127.0.0.1:8787/api/v1/workspaces/personal/issues
+curl -H "Authorization: Bearer YOUR_TOKEN" http://127.0.0.1:8787/api/v1/workspaces/personal/issues
 ```
 
 ### `token list`
