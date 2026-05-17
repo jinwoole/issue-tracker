@@ -59,7 +59,7 @@ issue-tracker serve [OPTIONS]
 Options:
 
 - `--addr <ADDR>`: Bind address and port. Default: `127.0.0.1:8787`.
-- `--require-token`: Require bearer-token authentication for all server requests.
+- `--require-token`: Required when binding outside loopback. Protected API and MCP routes require bearer tokens; health and OpenAPI endpoints remain unauthenticated.
 
 Examples:
 
@@ -73,7 +73,7 @@ Notes:
 
 - The REST API is served under `/api/v1/...`.
 - MCP is served at `POST /mcp`.
-- Binding to an external address requires `--require-token`.
+- Binding to an external address requires `--require-token`. Use it for local MCP agent workflows too, so examples match scoped-token usage.
 
 ### `health`
 
@@ -573,7 +573,7 @@ issue-tracker --json token create \
 Run a local server for API and MCP clients:
 
 ```bash
-issue-tracker serve --addr 127.0.0.1:8787
+issue-tracker serve --addr 127.0.0.1:8787 --require-token
 ```
 
 Use a separate state directory:

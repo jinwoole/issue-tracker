@@ -68,7 +68,7 @@ The authoritative validation list lives in `src/support.rs::valid_scope`:
 - MCP returns JSON-RPC errors with the same product error codes in `error.data.code`.
 - Disabled actors return `forbidden` with `reason: actor_inactive` and actor handle/status details.
 - Revoked and expired tokens return `unauthorized`, not `forbidden`, because the credential is no longer valid.
-- MCP tool metadata must include `_meta.requiredScope` for every listed tool. `actor.me` is the only current MCP tool intentionally exposed with `requiredScope: none` after authentication.
+- MCP tool metadata must include `_meta.requiredScope` for every listed tool. `actor.me` is the only current MCP tool intentionally exposed with `requiredScope: authenticated`, which means a valid token is required but no additional permission scope is needed.
 - OpenAPI must document every HTTP route, method, and required scope/security state.
 
 ## Required negative tests

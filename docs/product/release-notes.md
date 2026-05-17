@@ -1,5 +1,20 @@
 # Release Notes
 
+## Sprint 003
+
+Sprint 003 rewrites the main onboarding path for potential users: the README now leads with user value, a single copy-pasteable MCP quickstart, accurate token examples, and links into focused guides instead of internal sprint language.
+
+### User-visible changes
+
+- README now has one primary source-build quickstart for a local MCP issue server.
+- Bearer-token curl examples use `$ISSUE_TRACKER_MCP_TOKEN` instead of placeholder fragments.
+- Agent and Korean quickstart docs now match the same actor/token/audit workflow.
+- CLI help/reference text now matches token expiry units, JSONL/CSV import, and issuepack directory export behavior.
+
+### Known gaps
+
+- There is still no v0.1 tag, binary package, hosted control plane, web UI, or package-manager install path.
+
 ## Sprint 002
 
 Sprint 002 hardens the core MCP agent loop: an MCP-capable coding agent can connect to local Issue Tracker, discover scoped issue tools, create/update/comment/change status, and inspect the append-only audit trail with `issue.get({"include_events": true})`.

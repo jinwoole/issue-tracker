@@ -209,12 +209,6 @@ Common errors:
 - Hermes: configure an HTTP MCP server with `url: "http://127.0.0.1:8787/mcp"` and an `Authorization: Bearer YOUR_TOKEN` header in local Hermes config, then restart Hermes so MCP discovery reruns.
 - Claude Code: configure a Streamable HTTP/HTTP MCP server pointed at `/mcp` and pass the same authorization header. Exact config syntax depends on Claude Code version; the transport, URL, and header are the contract.
 
-## Release Gate
+## Maintainer release check
 
-Before publishing a release that changes MCP behavior, run:
-
-```bash
-scripts/release-check.sh
-```
-
-The release check verifies the same smoke path this guide asks users to debug manually: HTTP auth, MCP `initialize`, MCP `tools/list`, read-only tool filtering, forbidden write calls, unauthorized MCP failure, and mutation event attribution.
+Before publishing a release that changes MCP behavior, maintainers should run `scripts/release-check.sh`. The release check verifies the same smoke path this guide asks users to debug manually: HTTP auth, MCP `initialize`, MCP `tools/list`, read-only tool filtering, forbidden write calls, unauthorized MCP failure, and mutation event attribution.

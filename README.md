@@ -3,49 +3,50 @@
 [![Status](https://img.shields.io/badge/status-pre--v0.1-orange)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-**Issue Tracker is a local-first, single-binary, MCP-native issue system for AI agents and automation.**
+**Issue Tracker runs a local issue backend that AI agents can safely use through CLI, HTTP, and MCP.**
 
-It is not trying to be a prettier Jira. It is the small, auditable task substrate an agent harness can run beside a repo: one binary, one SQLite file, one HTTP/MCP server, scoped actor tokens, and an append-only event log for every mutation.
+Use it when you want coding agents, CI bots, or local automation to create and update issues without giving them broad SaaS credentials. State stays in SQLite, each actor gets scoped tokens, and every mutation is recorded in an append-only event log.
 
-[📖 한국어](docs/ko/README.md) · [Product positioning](docs/product/positioning.md)
+[📖 한국어](docs/ko/README.md) · [Five-minute MCP quickstart](docs/guide/agent-mcp-quickstart.md)
 
----
+## What you get
 
-## Who this is for first
+- **One local binary** for CLI, REST API, and Streamable HTTP MCP.
+- **Portable SQLite state** in a local `.issue-tracker/` directory.
+- **Actor-scoped tokens** for humans, services, and agents.
+- **MCP tools** for `actor.me`, issue search/get/create/update/status/comment, and external references when scoped.
+- **Auditable changes** through `issue.get({"include_events": true})` when the token has `event:read`.
 
-The first user is a technical founder, agent-framework builder, or automation-heavy engineer coordinating multiple AI agents locally.
+## Quick start: run a local MCP issue server
 
-They already have GitHub Issues, Linear, Jira, markdown task files, or ad-hoc agent memory. The missing piece is a local issue system that autonomous actors can safely mutate without losing attribution, permissions, or history.
+This path builds from source, starts a local server, verifies MCP discovery, and gives an agent token enough scope to perform the standard audited issue workflow. For detailed client-specific setup, use the [Five-minute MCP quickstart](docs/guide/agent-mcp-quickstart.md) as the canonical guide.
 
-## Killer workflow
-
-From a clean machine or repo, the target workflow is:
-
-1. Build or download one binary.
-2. Initialize a portable SQLite-backed workspace.
-3. Create scoped actors for humans, services, and agents.
-4. Start the HTTP server.
-5. Point Hermes, Codex, Claude Code, or another MCP client at `POST /mcp`.
-6. Let agents create, read, update, comment on, attach external references where scoped, and inspect audit events with every mutation recorded as an event.
-
-The goal is a five-minute path from zero to an MCP-connected, permissioned, auditable issue backend.
-
-## Five-minute agent quickstart
-
-This is the shortest path to a working MCP server an agent harness can call.
+### 1. Build
 
 ```bash
-git clone https://github.com/your-org/issue-tracker.git
+git clone https://github.com/jinwoole/issue-tracker.git
 cd issue-tracker
 cargo build --release
 export ISSUE_TRACKER_BIN="$PWD/target/release/issue-tracker"
+```
 
+### 2. Initialize local state
+
+```bash
 "$ISSUE_TRACKER_BIN" init --name my-workspace --project CORE
+```
+
+This creates `.issue-tracker/` in the current directory.
+
+### 3. Create an agent actor and token
+
+```bash
 "$ISSUE_TRACKER_BIN" actor create \
   --workspace my-workspace \
   --kind agent \
   --handle coding-agent \
   --name "Coding Agent"
+
 "$ISSUE_TRACKER_BIN" --json token create \
   --workspace my-workspace \
   --actor coding-agent \
@@ -59,17 +60,29 @@ export ISSUE_TRACKER_BIN="$PWD/target/release/issue-tracker"
   --scope project:read \
   --scope actor:read \
   > /tmp/issue-tracker-token.json
+
 export ISSUE_TRACKER_MCP_TOKEN="$(python3 -c 'import json; print(json.load(open("/tmp/issue-tracker-token.json"))["token"])')"
 ```
 
-Start the server in a second terminal:
+The raw token is shown only once. Keep it in an environment variable or local MCP config. Do not commit it.
+
+### 4. Start the server
+
+Run this in a second terminal:
 
 ```bash
 cd /path/to/issue-tracker
 ./target/release/issue-tracker serve --addr 127.0.0.1:8787 --require-token
 ```
 
-Verify MCP discovery before connecting an agent:
+The same process serves:
+
+- REST API: `http://127.0.0.1:8787/api/v1/...`
+- MCP endpoint: `http://127.0.0.1:8787/mcp`
+
+### 5. Verify MCP discovery
+
+Run this from the terminal where `ISSUE_TRACKER_MCP_TOKEN` is set:
 
 ```bash
 curl -fsS -X POST http://127.0.0.1:8787/mcp \
@@ -79,128 +92,56 @@ curl -fsS -X POST http://127.0.0.1:8787/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
-Expected result: HTTP 200 with a JSON-RPC `result.tools` array containing `actor.me`, `issue.search`, `issue.get`, and write tools allowed by your token scopes.
+Expected result: HTTP 200 with a JSON-RPC `result.tools` array containing `actor.me`, `issue.search`, `issue.get`, and the write tools allowed by your token scopes.
 
-Then ask your MCP client:
+### 6. Ask an MCP client to prove the loop
 
-> Use the Issue Tracker tools to identify yourself, search CORE issues, create one test issue, update it, add a comment, then fetch it with `include_events: true` so I can verify the local audit trail.
+After connecting Hermes, Codex, Claude Code, or another Streamable HTTP MCP client, try:
 
-The canonical audit path is `issue.get({"include_events": true})`; it requires `event:read`. Sprint 002 does not define a separate `issue.events` MCP tool.
+> Use Issue Tracker MCP to identify yourself, search CORE issues, create one test issue, update it, add a comment, change its status to done, then fetch it with `include_events: true` so I can verify the audit trail.
 
-Next, connect your agent client:
+There is no separate `issue.events` MCP tool. Use `issue.get({"include_events": true})` to inspect issue events.
 
-- Hermes Agent: add an HTTP MCP server in `~/.hermes/config.yaml` with `url: "http://127.0.0.1:8787/mcp"` and an `Authorization: Bearer YOUR_TOKEN` header, then restart Hermes.
-- Codex: run `codex mcp add issue-tracker --url http://127.0.0.1:8787/mcp --bearer-token-env-var ISSUE_TRACKER_MCP_TOKEN`.
-- Claude Code: configure a Streamable HTTP/HTTP MCP server pointed at `http://127.0.0.1:8787/mcp` and pass `Authorization: Bearer YOUR_TOKEN` on every request.
+## Connect an agent client
 
-For the full agent setup, see [Five-minute MCP quickstart for agent clients](docs/guide/agent-mcp-quickstart.md).
+- **Hermes Agent:** add an HTTP MCP server in `~/.hermes/config.yaml` with `url: "http://127.0.0.1:8787/mcp"` and an `Authorization: Bearer YOUR_TOKEN` header, then restart Hermes.
+- **Codex:** run `codex mcp add issue-tracker --url http://127.0.0.1:8787/mcp --bearer-token-env-var ISSUE_TRACKER_MCP_TOKEN`.
+- **Claude Code or another MCP client:** configure Streamable HTTP/HTTP transport to `http://127.0.0.1:8787/mcp` and send `Authorization: Bearer YOUR_TOKEN` on each request.
 
-## Why agent-native, MCP-native, and local-first
+For the full setup, see [Five-minute MCP quickstart for agent clients](docs/guide/agent-mcp-quickstart.md).
 
-- **Agent-native**: The primary interface is CLI/API/MCP automation, not a human-first web UI. Actors, scopes, and event history are product primitives because agents need safe autonomy.
-- **MCP-native**: Agents should not need custom glue code to coordinate work. The server exposes Streamable HTTP MCP at `POST /mcp` so agent harnesses can discover and call issue tools directly.
-- **Local-first**: State lives in a portable SQLite database. You can run it beside a repo, copy it, back it up, inspect it, and keep working without a hosted SaaS dependency.
-- **Audit-first**: Every mutation is attributed to an actor and appended to an event log. If an agent changed state, the product should be able to tell you who, when, and why.
+## Core concepts
 
-## Features
+- **Workspace:** a local issue database namespace, backed by SQLite.
+- **Project:** a project key such as `CORE` used in issue keys and filtering.
+- **Actor:** a human, service, or agent identity that owns mutations.
+- **Token scope:** the permission set that controls both tool discovery and tool calls.
+- **Event log:** append-only history for issue changes, comments, links, and status updates.
 
-- **Single binary**: CLI, HTTP API, and MCP server in one executable.
-- **Headless by design**: Optimized for CLI, HTTP, and MCP workflows. No frontend in the v0.1 wedge.
-- **Portable SQLite**: Backed by a local `.issue-tracker.sqlite` database.
-- **Actor and token model**: Humans, services, and agents mutate through scoped identities.
-- **Append-only events**: Issue changes, comments, links, and other mutations are attributable and auditable.
-- **OpenAPI + MCP**: HTTP routes are documented through `/openapi.json`; MCP is available at `POST /mcp`.
+## Current limitations
 
-## Non-goals for v0.1
-
-- Hosted SaaS control plane.
-- Web UI or human-heavy project-management surface area.
-- Replacing GitHub Issues, Linear, or Jira for broad organization planning.
-- Multi-node sync, workflow automation suites, or enterprise reporting.
-- Agent memory or free-form knowledge storage. This is a structured issue/task substrate.
-
-## Installation
-
-```bash
-git clone https://github.com/your-org/issue-tracker.git
-cd issue-tracker
-cargo build --release
-```
-
-## Quick start
-
-### 1. Initialize
-
-```bash
-issue-tracker init --name my-workspace --project CORE
-```
-
-### 2. Create an agent token
-
-```bash
-issue-tracker actor create --workspace my-workspace --kind agent --handle coding-agent --name "Coding Agent"
-issue-tracker --json token create \
-  --workspace my-workspace \
-  --actor coding-agent \
-  --scope issue:read \
-  --scope issue:create \
-  --scope issue:update
-```
-
-### 3. Run server
-
-```bash
-issue-tracker serve --addr 127.0.0.1:8787 --require-token
-```
-
-The same server exposes the HTTP API and Streamable HTTP MCP at `POST /mcp`.
+Issue Tracker is intentionally local and headless today. It does not yet provide a hosted control plane, web UI, multi-node sync, package-manager install path, or broad Jira/Linear replacement workflow.
 
 ## Guides
 
-- [Five-minute MCP quickstart](docs/guide/agent-mcp-quickstart.md): Connect Hermes, Codex, Claude Code, or another MCP client to the local MCP endpoint.
-- [Product positioning](docs/product/positioning.md): First user, wedge, differentiation, principles, and open questions.
-- [Release notes](docs/product/release-notes.md): User-visible changes, known gaps, and release readiness notes.
-- [CLI Guide](docs/guide/cli.md): Workflow-oriented setup and daily operation guide.
-- [CLI Reference](docs/guide/cli-reference.md): Complete command reference with every CLI command, option, and example usage.
-- [Codex MCP Guide](docs/guide/codex-mcp.md): Codex-specific setup notes for the same HTTP MCP endpoint.
-- [MCP Contract](docs/specs/mcp-contract.md): Endpoint, headers, tool metadata, scope rules, and error shapes.
+- [Five-minute MCP quickstart](docs/guide/agent-mcp-quickstart.md): connect Hermes, Codex, Claude Code, or another MCP client to the local MCP endpoint.
+- [CLI Guide](docs/guide/cli.md): common local workspace and token workflows.
+- [CLI Reference](docs/guide/cli-reference.md): every CLI command, option, and example.
+- [Codex MCP Guide](docs/guide/codex-mcp.md): Codex-specific setup notes.
+- [MCP Contract](docs/specs/mcp-contract.md): endpoint, headers, scopes, tool metadata, and error shapes.
+- [Product positioning](docs/product/positioning.md): deeper product thesis, differentiation, and non-goals.
+- [Release notes](docs/product/release-notes.md): user-visible changes and known gaps.
 
-## API usage
+## API example
 
-### Provision actor
-
-```bash
-issue-tracker actor create --workspace my-workspace --kind service --handle ci-bot --name "CI Bot"
-```
-
-### Issue token
+Create an issue over HTTP:
 
 ```bash
-issue-tracker token create --workspace my-workspace --actor ci-bot --scope issue:create --scope issue:read
-```
-
-### Create issue
-
-```bash
-curl -X POST http://127.0.0.1:8787/api/v1/workspaces/my-workspace/issues \
-  -H "Authorization: Bearer $ISSUE_TRACKER_API_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"title": "Test Issue", "body": "Description"}'
-```
-
-### MCP tools list
-
-```bash
-curl -X POST http://127.0.0.1:8787/mcp \
+curl -fsS -X POST http://127.0.0.1:8787/api/v1/workspaces/my-workspace/issues \
   -H "Authorization: Bearer $ISSUE_TRACKER_MCP_TOKEN" \
-  -H "Accept: application/json, text/event-stream" \
   -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+  -d '{"title": "Test issue", "body": "Created through the local HTTP API"}'
 ```
-
-## Product stance
-
-Issue Tracker wins only if it is the easiest safe issue substrate for autonomous local agents. When a feature makes the five-minute agent workflow slower, weakens scoped authorization, or hides the event trail, it is probably outside the wedge.
 
 ## License
 

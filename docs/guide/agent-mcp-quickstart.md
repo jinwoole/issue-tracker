@@ -1,8 +1,8 @@
 # Five-minute MCP quickstart for agent clients
 
-This guide takes a new agent-harness user from a clean checkout to an MCP-connected Issue Tracker server.
+This guide takes you from a clean checkout to a local Issue Tracker MCP server that an agent can call with a scoped token.
 
-Use it when you want Hermes, Codex, Claude Code, or another MCP client to create and update local issues through `POST /mcp` with a scoped token.
+Use it when you want Hermes, Codex, Claude Code, or another Streamable HTTP MCP client to create, update, comment on, and audit local issues through `POST /mcp`.
 
 ## What you will have
 
@@ -10,15 +10,15 @@ After the steps below, you will have:
 
 - one local Issue Tracker binary,
 - one `.issue-tracker/` state directory with a SQLite database,
-- one service actor named `coding-agent`,
-- one bearer token scoped to issue work,
-- one HTTP server exposing REST and Streamable HTTP MCP at `http://127.0.0.1:8787/mcp`,
+- one agent actor named `coding-agent`,
+- one bearer token scoped to normal issue work,
+- one HTTP server exposing REST and MCP at `http://127.0.0.1:8787/mcp`,
 - one verified MCP `tools/list` response.
 
 ## 1. Build the binary
 
 ```bash
-git clone https://github.com/your-org/issue-tracker.git
+git clone https://github.com/jinwoole/issue-tracker.git
 cd issue-tracker
 cargo build --release
 export ISSUE_TRACKER_BIN="$PWD/target/release/issue-tracker"
@@ -116,7 +116,7 @@ After connecting a client, use a first prompt like:
 
 > Use Issue Tracker MCP to identify yourself, search CORE issues, create a test issue, update its body, add a short comment, change its status to done, then fetch it with `include_events: true` so I can verify the audit trail.
 
-The canonical local audit path is `issue.get({"include_events": true})`; it requires `event:read`. Sprint 002 does not define a separate `issue.events` MCP tool.
+The canonical local audit path is `issue.get({"include_events": true})`; it requires `event:read`. There is no separate `issue.events` MCP tool.
 
 ## 6. Connect Hermes Agent
 
@@ -163,9 +163,9 @@ codex mcp get issue-tracker
 
 Do not configure Issue Tracker as a stdio MCP server. Issue Tracker already exposes a Streamable HTTP MCP endpoint.
 
-## 8. Connect Claude Code
+## 8. Connect Claude Code or another HTTP MCP client
 
-Claude Code versions differ in their exact HTTP MCP config syntax. The contract Issue Tracker needs is stable:
+Claude Code versions differ in exact HTTP MCP config syntax. The Issue Tracker contract is stable:
 
 ```text
 Transport: Streamable HTTP / HTTP
@@ -173,7 +173,7 @@ URL: http://127.0.0.1:8787/mcp
 Header: Authorization: Bearer YOUR_TOKEN
 ```
 
-If your Claude Code version supports project MCP JSON, use a local, uncommitted config equivalent to:
+If your client supports project MCP JSON, use a local, uncommitted config equivalent to:
 
 ```json
 {
@@ -189,13 +189,7 @@ If your Claude Code version supports project MCP JSON, use a local, uncommitted 
 }
 ```
 
-Then run:
-
-```bash
-claude mcp list
-```
-
-In an interactive Claude Code session, use `/mcp` to inspect connected servers. If your CLI expects a different HTTP transport flag, run `claude mcp add --help` and map the same URL and header into that version's syntax.
+Then inspect connected MCP servers in that client. If the CLI expects a different HTTP transport flag, map the same URL and authorization header into that version's syntax.
 
 ## Troubleshooting
 

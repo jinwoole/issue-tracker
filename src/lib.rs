@@ -145,7 +145,8 @@ struct ServeArgs {
     /// Address and port for the HTTP API and MCP server.
     #[arg(long, default_value = "127.0.0.1:8787")]
     addr: SocketAddr,
-    /// Require bearer-token authentication for all server requests.
+    /// Required when binding outside loopback. Protected API and MCP routes require bearer tokens;
+    /// health and OpenAPI endpoints remain unauthenticated.
     #[arg(long, default_value_t = false)]
     require_token: bool,
 }
@@ -330,7 +331,7 @@ struct TokenCreateArgs {
     /// Project key or id. Repeat this flag to limit the token to multiple projects.
     #[arg(long = "project")]
     projects: Vec<String>,
-    /// Expiration duration, such as `30d`, `12h`, or `3600s`.
+    /// Expiration duration, such as `30d`, `12h`, or `45m`.
     #[arg(long)]
     expires_in: Option<String>,
     /// Workspace name or id.
@@ -350,12 +351,12 @@ enum DbCommand {
 enum ImportCommand {
     #[command(about = "Validate and summarize an import file")]
     Preview {
-        /// Path to the JSONL import file.
+        /// Path to the JSONL or CSV import file.
         file: PathBuf,
     },
-    #[command(about = "Import issues from a JSONL file")]
+    #[command(about = "Import issues from a JSONL or CSV file")]
     Run {
-        /// Path to the JSONL import file.
+        /// Path to the JSONL or CSV import file.
         file: PathBuf,
         /// Workspace name or id.
         #[arg(long = "workspace", required = true)]
@@ -365,9 +366,9 @@ enum ImportCommand {
 
 #[derive(Subcommand)]
 enum ExportCommand {
-    #[command(about = "Export an issuepack JSON file")]
+    #[command(about = "Export an issuepack directory")]
     Issuepack {
-        /// Output file path.
+        /// Output directory path.
         #[arg(long)]
         output: PathBuf,
         /// Workspace name or id.

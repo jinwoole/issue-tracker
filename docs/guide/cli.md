@@ -5,7 +5,7 @@ This guide walks through common `issue-tracker` CLI workflows. For every command
 ## Install or Build
 
 ```bash
-git clone https://github.com/your-org/issue-tracker.git
+git clone https://github.com/jinwoole/issue-tracker.git
 cd issue-tracker
 cargo build --release
 ```
@@ -150,7 +150,7 @@ issue-tracker token revoke --workspace personal <TOKEN_ID>
 The same server exposes the REST API and MCP:
 
 ```bash
-issue-tracker serve --addr 127.0.0.1:8787
+issue-tracker serve --addr 127.0.0.1:8787 --require-token
 ```
 
 Endpoints:
@@ -158,7 +158,7 @@ Endpoints:
 - REST API: `http://127.0.0.1:8787/api/v1/...`
 - MCP: `http://127.0.0.1:8787/mcp`
 
-When binding outside localhost, require bearer-token authentication:
+For agent/MCP workflows, run with `--require-token` so examples match scoped-token usage. Protected API and MCP routes require bearer tokens; health and OpenAPI endpoints remain unauthenticated. When binding outside localhost, the server requires `--require-token`:
 
 ```bash
 issue-tracker serve --addr 0.0.0.0:8787 --require-token

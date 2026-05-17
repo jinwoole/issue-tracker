@@ -145,6 +145,16 @@ fn cli_help_includes_descriptions_examples_and_option_details() {
     assert!(help.contains("Examples:"));
     assert!(help.contains("issue-tracker token create --workspace personal --actor ci-bot"));
 
+    let output = bin().args(["serve", "--help"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("Required when binding outside loopback"));
+    assert!(help.contains("health and OpenAPI endpoints remain unauthenticated"));
+
     let output = bin().args(["token", "create", "--help"]).output().unwrap();
     assert!(
         output.status.success(),
@@ -155,7 +165,42 @@ fn cli_help_includes_descriptions_examples_and_option_details() {
     assert!(help.contains("Create a scoped token for an actor"));
     assert!(help.contains("--workspace <TARGET_WORKSPACE>"));
     assert!(help.contains("Permission scope. Repeat this flag to add multiple scopes"));
-    assert!(help.contains("Expiration duration, such as `30d`, `12h`, or `3600s`"));
+    assert!(help.contains("Expiration duration, such as `30d`, `12h`, or `45m`"));
+
+    let output = bin()
+        .args(["import", "preview", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("Path to the JSONL or CSV import file"));
+
+    let output = bin().args(["import", "run", "--help"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("Import issues from a JSONL or CSV file"));
+    assert!(help.contains("Path to the JSONL or CSV import file"));
+
+    let output = bin()
+        .args(["export", "issuepack", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("Export an issuepack directory"));
+    assert!(help.contains("Output directory path"));
 
     let output = bin().args(["actor", "list", "--help"]).output().unwrap();
     assert!(
