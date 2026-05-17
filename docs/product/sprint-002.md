@@ -20,7 +20,7 @@ Issue Tracker is:
 
 - a local issue backend for AI coding agents,
 - one binary plus one SQLite file,
-- MCP-native as an official product surface,
+- a coherent CLI/HTTP/MCP issue workflow,
 - permissioned through actors, scoped tokens, and project allowlists,
 - audit-first through append-only events.
 

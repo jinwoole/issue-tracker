@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::SqliteRow;
-use sqlx::{QueryBuilder, Row, SqlitePool, Transaction};
+use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
@@ -3713,7 +3713,7 @@ async fn list_issues(
         qb.push(" AND p.key IN (");
         let mut separated = qb.separated(", ");
         for project in &ctx.project_allowlist {
-            separated.push_bind(project);
+            separated.push_bind(project.clone());
         }
         separated.push_unseparated(")");
     }
@@ -3905,7 +3905,7 @@ async fn list_events(
             qb.push(" AND p.key IN (");
             let mut separated = qb.separated(", ");
             for project in &ctx.project_allowlist {
-                separated.push_bind(project);
+                separated.push_bind(project.clone());
             }
             separated.push_unseparated(")");
         }
@@ -4498,22 +4498,57 @@ fn csv_external(row: &BTreeMap<String, String>) -> Value {
     Value::Object(external)
 }
 
-async fn export_manifest(state: &AppState, workspace_id: &str) -> Result<Value> {
+async fn export_manifest(
+    state: &AppState,
+    workspace_id: &str,
+    project_allowlist: &HashSet<String>,
+) -> Result<Value> {
     let workspace_name = get_workspace_name(&state.pool, workspace_id).await?;
-    let issues: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM issues i JOIN projects p ON p.project_id = i.project_id WHERE p.workspace_id = ?1",
-    )
-        .bind(workspace_id)
+    let project_filter = |qb: &mut QueryBuilder<'_, Sqlite>| {
+        if !project_allowlist.is_empty() {
+            qb.push(" AND p.key IN (");
+            let mut separated = qb.separated(", ");
+            for project in project_allowlist {
+                separated.push_bind(project.clone());
+            }
+            separated.push_unseparated(")");
+        }
+    };
+
+    let mut issues_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+        "SELECT COUNT(*) FROM issues i JOIN projects p ON p.project_id = i.project_id WHERE p.workspace_id = ",
+    );
+    issues_qb.push_bind(workspace_id);
+    project_filter(&mut issues_qb);
+    let issues: i64 = issues_qb
+        .build_query_scalar()
         .fetch_one(&state.pool)
         .await?;
-    let comments: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM comments c JOIN issues i ON i.issue_id = c.issue_id JOIN projects p ON p.project_id = i.project_id WHERE p.workspace_id = ?1",
-    )
-        .bind(workspace_id)
+
+    let mut comments_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+        "SELECT COUNT(*) FROM comments c JOIN issues i ON i.issue_id = c.issue_id JOIN projects p ON p.project_id = i.project_id WHERE p.workspace_id = ",
+    );
+    comments_qb.push_bind(workspace_id);
+    project_filter(&mut comments_qb);
+    let comments: i64 = comments_qb
+        .build_query_scalar()
         .fetch_one(&state.pool)
         .await?;
-    let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE workspace_id = ?1")
-        .bind(workspace_id)
+
+    let mut events_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+        "SELECT COUNT(*) FROM events e LEFT JOIN projects p ON p.project_id = e.project_id WHERE e.workspace_id = ",
+    );
+    events_qb.push_bind(workspace_id);
+    if !project_allowlist.is_empty() {
+        events_qb.push(" AND p.key IN (");
+        let mut separated = events_qb.separated(", ");
+        for project in project_allowlist {
+            separated.push_bind(project.clone());
+        }
+        separated.push_unseparated(")");
+    }
+    let events: i64 = events_qb
+        .build_query_scalar()
         .fetch_one(&state.pool)
         .await?;
     Ok(json!({
@@ -4526,7 +4561,8 @@ async fn export_manifest(state: &AppState, workspace_id: &str) -> Result<Value> 
 }
 
 async fn export_issuepack(state: &AppState, output: &Path, workspace_id: &str) -> Result<Value> {
-    let manifest = export_manifest(state, workspace_id).await?;
+    let project_allowlist = HashSet::new();
+    let manifest = export_manifest(state, workspace_id, &project_allowlist).await?;
     fs::create_dir_all(output)?;
     fs::write(
         output.join("manifest.json"),

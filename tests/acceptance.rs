@@ -1887,6 +1887,66 @@ async fn allowlist_filtering_happens_before_pagination() {
 }
 
 #[tokio::test]
+async fn export_endpoints_respect_project_allowlists() {
+    let tmp = TempDir::new().unwrap();
+    let workspace = workspace_arg(tmp.path());
+    init_workspace(&workspace);
+    create_actor(&workspace, "limited");
+    create_project(&workspace, "APP");
+
+    let system = create_token(&workspace, "system", &["issue:create", "export:run"], &[]);
+    let limited = create_token(&workspace, "limited", &["export:run"], &["CORE"]);
+
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let mut server = spawn_server(&workspace, &addr);
+    wait_ready(port, &mut server).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+
+    for (project, title) in [("APP", "APP export leak"), ("CORE", "CORE export allowed")] {
+        client
+            .post(format!("{base}/api/v1/workspaces/personal/issues"))
+            .bearer_auth(&system)
+            .json(&json!({"project": project, "title": title}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+
+    let issuepack: Value = client
+        .post(format!("{base}/api/v1/export/issuepack"))
+        .bearer_auth(&limited)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(issuepack["counts"]["issues"], 1);
+
+    let jsonl: Value = client
+        .post(format!("{base}/api/v1/export/jsonl"))
+        .bearer_auth(&limited)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(jsonl["issues"], 1);
+
+    server.kill().ok();
+    server.wait().ok();
+}
+
+#[tokio::test]
 async fn http_mcp_rejects_disabled_revoked_and_expired_tokens() {
     let tmp = TempDir::new().unwrap();
     let workspace = workspace_arg(tmp.path());

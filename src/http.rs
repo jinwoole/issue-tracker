@@ -679,7 +679,9 @@ async fn http_export_issuepack(
     headers: HeaderMap,
 ) -> HttpResult<Value> {
     let ctx = require_auth(&state, &headers, "export:run").await?;
-    Ok(Json(export_manifest(&state, &ctx.workspace_id).await?))
+    Ok(Json(
+        export_manifest(&state, &ctx.workspace_id, &ctx.project_allowlist).await?,
+    ))
 }
 
 async fn http_export_jsonl(
@@ -687,11 +689,18 @@ async fn http_export_jsonl(
     headers: HeaderMap,
 ) -> HttpResult<Value> {
     let ctx = require_auth(&state, &headers, "export:run").await?;
-    let issues: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM issues i JOIN projects p ON p.project_id = i.project_id WHERE p.workspace_id = ?1",
-    )
-        .bind(&ctx.workspace_id)
-        .fetch_one(&state.pool)
-        .await?;
+    let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+        "SELECT COUNT(*) FROM issues i JOIN projects p ON p.project_id = i.project_id WHERE p.workspace_id = ",
+    );
+    qb.push_bind(&ctx.workspace_id);
+    if !ctx.project_allowlist.is_empty() {
+        qb.push(" AND p.key IN (");
+        let mut separated = qb.separated(", ");
+        for project in &ctx.project_allowlist {
+            separated.push_bind(project);
+        }
+        separated.push_unseparated(")");
+    }
+    let issues: i64 = qb.build_query_scalar().fetch_one(&state.pool).await?;
     Ok(Json(json!({"format": "jsonl", "issues": issues})))
 }
