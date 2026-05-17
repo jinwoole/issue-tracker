@@ -10,6 +10,7 @@ Sprint 003 rewrites the main onboarding path for potential users: the README now
 - Bearer-token curl examples use `$ISSUE_TRACKER_MCP_TOKEN` instead of placeholder fragments.
 - Agent and Korean quickstart docs now match the same actor/token/audit workflow.
 - CLI help/reference text now matches token expiry units, JSONL/CSV import, and issuepack directory export behavior.
+- The README quickstart was smoke-tested from a fresh temporary checkout through MCP `tools/list`.
 
 ### Known gaps
 

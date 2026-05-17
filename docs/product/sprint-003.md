@@ -39,6 +39,7 @@ Sprint 002 made the MCP agent loop work, but the README and guides still leaked 
 - `README.md`, `docs/guide/agent-mcp-quickstart.md`, `docs/guide/codex-mcp.md`, and `docs/ko/README.md` contain no malformed bearer-token examples.
 - Token scopes in README support the prompt shown in README.
 - CLI help examples for token expiry, import, and issuepack export match implemented behavior.
+- README quickstart is verified from a fresh temporary checkout through build, init, actor/token creation, server startup, and MCP `tools/list`.
 - `scripts/release-check.sh` passes.
 
 ## Operating model
