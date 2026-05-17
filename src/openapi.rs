@@ -2,13 +2,11 @@ use super::*;
 
 pub(crate) fn openapi_doc() -> Value {
     let mut paths = Map::new();
+    paths.insert("/healthz".to_string(), json!({"get": public_op("Health")}));
+    paths.insert("/readyz".to_string(), json!({"get": public_op("Ready")}));
     paths.insert(
-        "/healthz".to_string(),
-        json!({"get": op(&[], "Health", None, vec![], false)}),
-    );
-    paths.insert(
-        "/readyz".to_string(),
-        json!({"get": op(&[], "Ready", None, vec![], false)}),
+        "/openapi.json".to_string(),
+        json!({"get": public_op("OpenApiDocument")}),
     );
     paths.insert(
         "/api/v1/workspaces".to_string(),
@@ -194,6 +192,14 @@ pub(crate) fn openapi_doc() -> Value {
     })
 }
 
+fn public_op(response_schema: &str) -> Value {
+    let mut operation = op(&[], response_schema, None, vec![], false);
+    if let Value::Object(ref mut object) = operation {
+        object.insert("security".to_string(), json!([]));
+    }
+    operation
+}
+
 fn op(
     scopes: &[&str],
     response_schema: &str,
@@ -322,6 +328,7 @@ fn schemas() -> Value {
         },
         "Health": {"type": "object", "properties": {"ok": {"type": "boolean"}}},
         "Ready": {"type": "object", "properties": {"ready": {"type": "boolean"}, "workspace": {"type": "string"}}},
+        "OpenApiDocument": {"type": "object", "additionalProperties": true},
         "Workspace": {"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}, "default_project": {"type": ["string", "null"]}}},
         "CurrentIdentity": {"type": "object", "properties": {"actor": schema_ref("CurrentActor"), "token": schema_ref("CurrentToken"), "workspace": schema_ref("Workspace")}},
         "CurrentActor": {"type": "object", "properties": {"id": {"type": "string"}, "handle": {"type": "string"}, "display_name": {"type": "string"}, "kind": {"type": "string"}, "status": {"type": "string"}}},

@@ -1703,7 +1703,7 @@ async fn apply_config(
     if dry_run {
         return Ok(json!({"valid": true, "dry_run": true, "plan": plan, "applied": false}));
     }
-    let actor_id = get_actor_id_in_workspace(&state.pool, &workspace_id, "system").await?;
+    let actor_id = get_actor_id_in_workspace(&state.pool, workspace_id, "system").await?;
     let content = toml::to_string_pretty(cfg)?;
     let mut tx = state.pool.begin().await?;
     sync_config_catalog_tx(&mut tx, workspace_id, cfg).await?;

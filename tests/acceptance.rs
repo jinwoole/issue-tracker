@@ -37,6 +37,97 @@ fn mcp_initialize(id: i64) -> Value {
     })
 }
 
+fn normalize_axum_path(path: &str) -> String {
+    path.split('/')
+        .map(|segment| {
+            if let Some(param) = segment.strip_prefix(':') {
+                format!("{{{param}}}")
+            } else {
+                segment.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn routed_http_operations() -> Vec<(String, &'static str)> {
+    let source = include_str!("../src/http.rs");
+    let mut operations = Vec::new();
+    let mut offset = 0;
+
+    while let Some(relative_start) = source[offset..].find(".route(") {
+        let start = offset + relative_start + ".route(".len();
+        let mut depth = 1_i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut end = start;
+
+        for (index, ch) in source[start..].char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_string = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = start + index;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let block = &source[start..end];
+        let Some(first_quote) = block.find('"') else {
+            offset = end + 1;
+            continue;
+        };
+        let Some(rest) = block[first_quote + 1..].find('"') else {
+            offset = end + 1;
+            continue;
+        };
+        let path = normalize_axum_path(&block[first_quote + 1..first_quote + 1 + rest]);
+        for (needle, method) in [
+            ("get(", "get"),
+            ("post(", "post"),
+            ("patch(", "patch"),
+            ("delete(", "delete"),
+        ] {
+            if block.contains(needle)
+                && !operations
+                    .iter()
+                    .any(|entry| entry == &(path.clone(), method))
+            {
+                operations.push((path.clone(), method));
+            }
+        }
+        offset = end + 1;
+    }
+
+    operations.sort();
+    operations
+}
+
+#[test]
+fn source_route_parser_covers_expected_public_routes() {
+    let operations = routed_http_operations();
+    assert!(operations.contains(&("/healthz".to_string(), "get")));
+    assert!(operations.contains(&("/readyz".to_string(), "get")));
+    assert!(operations.contains(&("/openapi.json".to_string(), "get")));
+    assert!(operations.contains(&("/api/v1/auth/me".to_string(), "get")));
+    assert!(operations.contains(&("/api/v1/workspaces/{workspace}/issues".to_string(), "post",)));
+}
+
 #[test]
 fn cli_help_includes_descriptions_examples_and_option_details() {
     let output = bin().arg("--help").output().unwrap();
@@ -265,6 +356,18 @@ fn cli_initializes_workspace_creates_actors_tokens_and_keeps_raw_tokens_out_of_d
         .join(".issue-tracker/issue-tracker.sqlite")
         .exists());
     assert!(tmp.path().join(".issue-tracker/secret").exists());
+
+    let output = bin()
+        .args(["--state-dir", &workspace, "--json", "health"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let health: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(health["ok"], true);
 
     let output = bin()
         .args(["--state-dir", &workspace, "--json", "config", "validate"])
@@ -744,6 +847,34 @@ async fn http_issue_flow_enforces_bearer_auth_and_records_events() {
 
     let client = reqwest::Client::new();
     let base = format!("http://127.0.0.1:{port}");
+
+    let health: Value = client
+        .get(format!("{base}/healthz"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["ok"], true);
+
+    let ready: Value = client
+        .get(format!("{base}/readyz"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ready["ready"], true);
+    assert!(ready["workspace"]
+        .as_str()
+        .unwrap()
+        .ends_with(".issue-tracker"));
 
     let unauth = client
         .get(format!("{base}/api/v1/workspaces/personal/issues"))
@@ -1340,6 +1471,25 @@ async fn openapi_documents_real_methods_and_scopes() {
         .await
         .unwrap();
     assert_eq!(openapi["openapi"], "3.1.0");
+    let documented_paths = openapi["paths"].as_object().unwrap();
+    for (path, method) in routed_http_operations() {
+        assert!(
+            documented_paths
+                .get(&path)
+                .and_then(|methods| methods.get(method))
+                .is_some(),
+            "OpenAPI missing {method} {path}"
+        );
+    }
+    assert_eq!(openapi["paths"]["/healthz"]["get"]["security"], json!([]));
+    assert_eq!(openapi["paths"]["/readyz"]["get"]["security"], json!([]));
+    assert_eq!(
+        openapi["paths"]["/openapi.json"]["get"]["security"],
+        json!([])
+    );
+    assert!(openapi["paths"]["/api/v1/auth/me"]["get"]
+        .get("security")
+        .is_none());
     assert_eq!(
         openapi["paths"]["/api/v1/workspaces/{workspace}/issues"]["post"]
             ["x-issue-tracker-required-scopes"],

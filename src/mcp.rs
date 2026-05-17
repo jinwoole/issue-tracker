@@ -682,7 +682,7 @@ fn mcp_schema_issue_create(state: &AppState) -> Value {
         "type": "object",
         "required": ["title"],
         "properties": {
-            "project": project_schema(state, &format!("Project key. Defaults to {} when omitted.", state.config.defaults.project)),
+            "project": project_schema(state, format!("Project key. Defaults to {} when omitted.", state.config.defaults.project)),
             "title": {"type": "string", "description": "Required issue title. Must not be blank."},
             "body": {"type": "string", "description": "Issue body in plain text or Markdown. Maximum size is 1 MiB."},
             "priority": priority_schema(state, true, "Optional priority key. Use configured keys, not labels such as Low. Omit or pass null for no priority."),
