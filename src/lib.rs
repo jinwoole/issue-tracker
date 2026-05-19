@@ -128,6 +128,11 @@ enum Command {
         #[command(subcommand)]
         command: ExportCommand,
     },
+    #[command(about = "Submit, read, and decide Agent Alignment Reviews")]
+    Alignment {
+        #[command(subcommand)]
+        command: AlignmentCommand,
+    },
 }
 
 #[derive(Args)]
@@ -386,6 +391,55 @@ enum ExportCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum AlignmentCommand {
+    #[command(about = "Get an issue's Agent Alignment Review")]
+    Get {
+        /// Issue key, for example CORE-1.
+        key: String,
+        /// Workspace name or id.
+        #[arg(long = "workspace", required = true)]
+        target_workspace: Option<String>,
+    },
+    #[command(about = "Submit or update an Agent Alignment Review")]
+    Submit(AlignmentSubmitArgs),
+    #[command(about = "Record a human decision on an Agent Alignment Review")]
+    Decide(AlignmentDecisionArgs),
+}
+
+#[derive(Args, Deserialize)]
+struct AlignmentSubmitArgs {
+    /// Issue key, for example CORE-1.
+    key: String,
+    /// Review summary.
+    #[arg(long)]
+    summary: String,
+    /// Evidence JSON object.
+    #[arg(long, default_value = "{}")]
+    evidence: String,
+    /// Notes JSON object for policy/ADR/docs/code consistency.
+    #[arg(long, default_value = "{}")]
+    notes: String,
+    /// Workspace name or id.
+    #[arg(long = "workspace", required = true)]
+    target_workspace: Option<String>,
+}
+
+#[derive(Args, Deserialize)]
+struct AlignmentDecisionArgs {
+    /// Issue key, for example CORE-1.
+    key: String,
+    /// Decision: approved, changes_requested, rejected, or needs_review.
+    #[arg(long)]
+    decision: String,
+    /// Decision rationale.
+    #[arg(long)]
+    rationale: Option<String>,
+    /// Workspace name or id.
+    #[arg(long = "workspace", required = true)]
+    target_workspace: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ValueEnum, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum ActorKind {
@@ -504,6 +558,18 @@ struct AuthContext {
     external: Value,
 }
 
+impl AuthContext {
+    async fn with_workspace(&self, state: &AppState, workspace: Option<&str>) -> Result<Self> {
+        let workspace_id = resolve_required_workspace_arg(&state.pool, workspace).await?;
+        let workspace_name = get_workspace_name(&state.pool, &workspace_id).await?;
+        let mut ctx = self.clone();
+        ctx.workspace_id = workspace_id;
+        ctx.workspace_name = workspace_name;
+        ctx.request_id = new_id();
+        Ok(ctx)
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct CurrentIdentityView {
     actor: CurrentActorView,
@@ -565,6 +631,8 @@ enum Action {
     ExportRun,
     EventRead,
     ExternalWrite,
+    AlignmentRead,
+    AlignmentWrite,
 }
 
 impl Action {
@@ -587,6 +655,8 @@ impl Action {
             Self::ExportRun => "export:run",
             Self::EventRead => "event:read",
             Self::ExternalWrite => "external:write",
+            Self::AlignmentRead => "alignment:read",
+            Self::AlignmentWrite => "alignment:write",
         }
     }
 }
@@ -703,6 +773,24 @@ struct EventView {
 }
 
 #[derive(Debug, Serialize)]
+struct AlignmentReviewView {
+    id: String,
+    issue_key: String,
+    status: String,
+    summary: String,
+    evidence: Value,
+    notes: Value,
+    decision: Option<String>,
+    rationale: Option<String>,
+    submitted_by: ActorLite,
+    decided_by: Option<ActorLite>,
+    submitted_at: String,
+    updated_at: String,
+    decided_at: Option<String>,
+    metadata: Value,
+}
+
+#[derive(Debug, Serialize)]
 struct ProjectView {
     id: String,
     key: String,
@@ -811,6 +899,25 @@ struct LinkInput {
 struct ExternalInput {
     #[serde(flatten)]
     external: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct AlignmentSubmitInput {
+    summary: String,
+    #[serde(default)]
+    evidence: Value,
+    #[serde(default)]
+    notes: Value,
+    #[serde(default)]
+    metadata: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct AlignmentDecisionInput {
+    decision: String,
+    rationale: Option<String>,
+    #[serde(default)]
+    metadata: Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1242,6 +1349,50 @@ pub async fn run() -> Result<()> {
                             .await?;
                     let report = export_jsonl(&state, output, &workspace_id).await?;
                     print_output(cli.json, &report)?;
+                }
+            }
+        }
+        Command::Alignment { command } => {
+            let state = load_state(&cli).await?;
+            let system_ctx = system_auth_context(&state).await?;
+            match command {
+                AlignmentCommand::Get {
+                    key,
+                    target_workspace,
+                } => {
+                    let mut ctx = system_ctx
+                        .with_workspace(&state, target_workspace.as_deref())
+                        .await?;
+                    ctx.scopes.insert("alignment:read".to_string());
+                    let review = get_alignment_review(&state, &ctx, key).await?;
+                    print_output(cli.json, &review)?;
+                }
+                AlignmentCommand::Submit(args) => {
+                    let mut ctx = system_ctx
+                        .with_workspace(&state, args.target_workspace.as_deref())
+                        .await?;
+                    ctx.scopes.insert("alignment:write".to_string());
+                    let input = AlignmentSubmitInput {
+                        summary: args.summary.clone(),
+                        evidence: serde_json::from_str(&args.evidence)?,
+                        notes: serde_json::from_str(&args.notes)?,
+                        metadata: json!({}),
+                    };
+                    let review = submit_alignment_review(&state, &ctx, &args.key, input).await?;
+                    print_output(cli.json, &review)?;
+                }
+                AlignmentCommand::Decide(args) => {
+                    let mut ctx = system_ctx
+                        .with_workspace(&state, args.target_workspace.as_deref())
+                        .await?;
+                    ctx.scopes.insert("alignment:write".to_string());
+                    let input = AlignmentDecisionInput {
+                        decision: args.decision.clone(),
+                        rationale: args.rationale.clone(),
+                        metadata: json!({}),
+                    };
+                    let review = decide_alignment_review(&state, &ctx, &args.key, input).await?;
+                    print_output(cli.json, &review)?;
                 }
             }
         }
@@ -2327,6 +2478,8 @@ fn action_for_scope(scope: &str) -> Option<Action> {
         "export:run" => Action::ExportRun,
         "event:read" => Action::EventRead,
         "external:write" => Action::ExternalWrite,
+        "alignment:read" => Action::AlignmentRead,
+        "alignment:write" => Action::AlignmentWrite,
         _ => return None,
     })
 }
@@ -2526,6 +2679,24 @@ async fn current_identity_view(state: &AppState, ctx: &AuthContext) -> Result<Cu
             name: ctx.workspace_name.clone(),
             default_project: row.try_get("default_project")?,
         },
+    })
+}
+
+async fn system_auth_context(state: &AppState) -> Result<AuthContext> {
+    let workspace_id = get_workspace_id(&state.pool).await?;
+    let workspace_name = get_workspace_name(&state.pool, &workspace_id).await?;
+    let actor_id = get_actor_id_in_workspace(&state.pool, &workspace_id, "system").await?;
+    Ok(AuthContext {
+        request_id: new_id(),
+        actor_id,
+        actor_handle: "system".to_string(),
+        actor_kind: ActorKind::System,
+        workspace_id,
+        workspace_name,
+        token_id: None,
+        scopes: HashSet::from(["admin:all".to_string()]),
+        project_allowlist: HashSet::new(),
+        external: json!({}),
     })
 }
 
@@ -2774,10 +2945,12 @@ fn role_allows(role: Option<&str>, action: Action) -> bool {
                 | Action::ExportRun
                 | Action::EventRead
                 | Action::ExternalWrite
+                | Action::AlignmentRead
+                | Action::AlignmentWrite
         ),
         "viewer" => matches!(
             action,
-            Action::IssueRead | Action::ExportRun | Action::EventRead
+            Action::IssueRead | Action::ExportRun | Action::EventRead | Action::AlignmentRead
         ),
         "maintainer" => matches!(
             action,
@@ -2792,6 +2965,8 @@ fn role_allows(role: Option<&str>, action: Action) -> bool {
                 | Action::LabelManage
                 | Action::ExternalWrite
                 | Action::EventRead
+                | Action::AlignmentRead
+                | Action::AlignmentWrite
         ),
         "contributor" => matches!(
             action,
@@ -2802,8 +2977,13 @@ fn role_allows(role: Option<&str>, action: Action) -> bool {
                 | Action::IssueStatus
                 | Action::IssueLink
                 | Action::ExternalWrite
+                | Action::AlignmentRead
+                | Action::AlignmentWrite
         ),
-        "commenter" => matches!(action, Action::IssueRead | Action::IssueComment),
+        "commenter" => matches!(
+            action,
+            Action::IssueRead | Action::IssueComment | Action::AlignmentRead
+        ),
         _ => false,
     }
 }
@@ -3278,6 +3458,174 @@ async fn add_comment(
     .await?;
     tx.commit().await?;
     get_comment_view(&state.pool, &comment_id).await
+}
+
+async fn get_alignment_review(
+    state: &AppState,
+    ctx: &AuthContext,
+    key: &str,
+) -> Result<AlignmentReviewView> {
+    let issue = issue_lookup(&state.pool, &ctx.workspace_id, key).await?;
+    ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
+    authorize(
+        &state.pool,
+        ctx,
+        Action::AlignmentRead,
+        Some(&issue.project_id),
+        Some(&issue.project_key),
+    )
+    .await
+    .map_err(anyhow_from_tracker)?;
+    get_alignment_review_view(&state.pool, &issue.issue_id).await
+}
+
+async fn submit_alignment_review(
+    state: &AppState,
+    ctx: &AuthContext,
+    key: &str,
+    input: AlignmentSubmitInput,
+) -> Result<AlignmentReviewView> {
+    if input.summary.trim().is_empty() {
+        return Err(anyhow!("alignment.summary is required"));
+    }
+    json_string(&input.evidence)?;
+    json_string(&input.notes)?;
+    json_string(&input.metadata)?;
+    let issue = issue_lookup(&state.pool, &ctx.workspace_id, key).await?;
+    ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
+    authorize(
+        &state.pool,
+        ctx,
+        Action::AlignmentWrite,
+        Some(&issue.project_id),
+        Some(&issue.project_key),
+    )
+    .await
+    .map_err(anyhow_from_tracker)?;
+    let existing: Option<(String, String)> =
+        sqlx::query_as("SELECT review_id, status FROM alignment_reviews WHERE issue_id = ?1")
+            .bind(&issue.issue_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    let review_id = existing
+        .as_ref()
+        .map(|(id, _)| id.clone())
+        .unwrap_or_else(new_id);
+    let now = now()?;
+    let action = if existing.is_some() {
+        "alignment_review.updated"
+    } else {
+        "alignment_review.submitted"
+    };
+    let mut tx = state.pool.begin().await?;
+    if existing.is_some() {
+        sqlx::query("UPDATE alignment_reviews SET status = 'submitted', summary = ?1, evidence_json = ?2, notes_json = ?3, decision = NULL, rationale = NULL, submitted_by_actor_id = ?4, decided_by_actor_id = NULL, submitted_at = ?5, updated_at = ?5, decided_at = NULL, metadata_json = ?6 WHERE review_id = ?7")
+            .bind(&input.summary)
+            .bind(json_string(&input.evidence)?)
+            .bind(json_string(&input.notes)?)
+            .bind(&ctx.actor_id)
+            .bind(&now)
+            .bind(json_string(&input.metadata)?)
+            .bind(&review_id)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        sqlx::query("INSERT INTO alignment_reviews (review_id, issue_id, status, summary, evidence_json, notes_json, submitted_by_actor_id, submitted_at, updated_at, metadata_json) VALUES (?1, ?2, 'submitted', ?3, ?4, ?5, ?6, ?7, ?7, ?8)")
+            .bind(&review_id)
+            .bind(&issue.issue_id)
+            .bind(&input.summary)
+            .bind(json_string(&input.evidence)?)
+            .bind(json_string(&input.notes)?)
+            .bind(&ctx.actor_id)
+            .bind(&now)
+            .bind(json_string(&input.metadata)?)
+            .execute(&mut *tx)
+            .await?;
+    }
+    record_event_tx(
+        &mut tx,
+        &issue.workspace_id,
+        Some(&issue.project_id),
+        "alignment_review",
+        &review_id,
+        Some(&issue.issue_id),
+        &ctx.actor_id,
+        action,
+        json!({"issue": key, "status": "submitted", "summary_len": input.summary.len()}),
+        Some(&ctx.request_id),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    get_alignment_review_view(&state.pool, &issue.issue_id).await
+}
+
+async fn decide_alignment_review(
+    state: &AppState,
+    ctx: &AuthContext,
+    key: &str,
+    input: AlignmentDecisionInput,
+) -> Result<AlignmentReviewView> {
+    let decision = input.decision.trim();
+    if !matches!(
+        decision,
+        "approved" | "changes_requested" | "rejected" | "needs_review"
+    ) {
+        return Err(anyhow!("invalid alignment decision: {decision}"));
+    }
+    json_string(&input.metadata)?;
+    let issue = issue_lookup(&state.pool, &ctx.workspace_id, key).await?;
+    ensure_project_allowed(ctx, &issue.project_key).map_err(anyhow_from_tracker)?;
+    authorize(
+        &state.pool,
+        ctx,
+        Action::AlignmentWrite,
+        Some(&issue.project_id),
+        Some(&issue.project_key),
+    )
+    .await
+    .map_err(anyhow_from_tracker)?;
+    let row = sqlx::query(
+        "SELECT review_id, submitted_by_actor_id FROM alignment_reviews WHERE issue_id = ?1",
+    )
+    .bind(&issue.issue_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| anyhow!("alignment review not found: {key}"))?;
+    let review_id: String = row.try_get("review_id")?;
+    let submitted_by: String = row.try_get("submitted_by_actor_id")?;
+    if submitted_by == ctx.actor_id {
+        return Err(anyhow_from_tracker(IssueTrackerError::Forbidden {
+            required: "independent alignment reviewer".to_string(),
+        }));
+    }
+    let now = now()?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("UPDATE alignment_reviews SET status = ?1, decision = ?1, rationale = ?2, decided_by_actor_id = ?3, decided_at = ?4, updated_at = ?4, metadata_json = ?5 WHERE review_id = ?6")
+        .bind(decision)
+        .bind(&input.rationale)
+        .bind(&ctx.actor_id)
+        .bind(&now)
+        .bind(json_string(&input.metadata)?)
+        .bind(&review_id)
+        .execute(&mut *tx)
+        .await?;
+    record_event_tx(
+        &mut tx,
+        &issue.workspace_id,
+        Some(&issue.project_id),
+        "alignment_review",
+        &review_id,
+        Some(&issue.issue_id),
+        &ctx.actor_id,
+        "alignment_review.decided",
+        json!({"issue": key, "decision": decision, "rationale": input.rationale}),
+        Some(&ctx.request_id),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    get_alignment_review_view(&state.pool, &issue.issue_id).await
 }
 
 async fn list_comments(
@@ -4029,6 +4377,49 @@ async fn get_link_view(pool: &SqlitePool, link_id: &str) -> Result<LinkView> {
             handle: row.try_get("handle")?,
             display_name: row.try_get("display_name")?,
         },
+        metadata: parse_json(row.try_get::<String, _>("metadata_json")?)?,
+    })
+}
+
+async fn get_alignment_review_view(
+    pool: &SqlitePool,
+    issue_id: &str,
+) -> Result<AlignmentReviewView> {
+    let row = sqlx::query(
+        "SELECT ar.*, i.key issue_key, sa.handle submitted_handle, sa.display_name submitted_name, da.handle decided_handle, da.display_name decided_name
+         FROM alignment_reviews ar
+         JOIN issues i ON i.issue_id = ar.issue_id
+         JOIN actors sa ON sa.actor_id = ar.submitted_by_actor_id
+         LEFT JOIN actors da ON da.actor_id = ar.decided_by_actor_id
+         WHERE ar.issue_id = ?1",
+    )
+    .bind(issue_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| anyhow!("alignment review not found"))?;
+    Ok(AlignmentReviewView {
+        id: row.try_get("review_id")?,
+        issue_key: row.try_get("issue_key")?,
+        status: row.try_get("status")?,
+        summary: row.try_get("summary")?,
+        evidence: parse_json(row.try_get::<String, _>("evidence_json")?)?,
+        notes: parse_json(row.try_get::<String, _>("notes_json")?)?,
+        decision: row.try_get("decision")?,
+        rationale: row.try_get("rationale")?,
+        submitted_by: ActorLite {
+            handle: row.try_get("submitted_handle")?,
+            display_name: row.try_get("submitted_name")?,
+        },
+        decided_by: match row.try_get::<Option<String>, _>("decided_handle")? {
+            Some(handle) => Some(ActorLite {
+                handle,
+                display_name: row.try_get::<String, _>("decided_name")?,
+            }),
+            None => None,
+        },
+        submitted_at: row.try_get("submitted_at")?,
+        updated_at: row.try_get("updated_at")?,
+        decided_at: row.try_get("decided_at")?,
         metadata: parse_json(row.try_get::<String, _>("metadata_json")?)?,
     })
 }

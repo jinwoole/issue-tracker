@@ -198,6 +198,8 @@ pub(crate) fn validate_scope(scope: &str) -> Result<()> {
         "export:run",
         "event:read",
         "external:write",
+        "alignment:read",
+        "alignment:write",
         "admin:all",
     ];
     if SCOPES.contains(&scope) {

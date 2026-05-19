@@ -349,6 +349,7 @@ Valid scopes:
 - `token:manage`
 - `import:run`, `export:run`
 - `event:read`
+- `alignment:read`, `alignment:write`
 - `external:write`
 - `admin:all`
 
@@ -400,7 +401,9 @@ issue-tracker --json token create \
 Use the returned token with HTTP or MCP:
 
 ```bash
-curl -H "Authorization: Bearer YOUR_TOKEN" http://127.0.0.1:8787/api/v1/workspaces/personal/issues
+export ISSUE_TRACKER_MCP_TOKEN='<token returned by token create>'
+curl -H "Authorization: Bearer ${ISSUE_TRACKER_MCP_TOKEN}" \
+  http://127.0.0.1:8787/api/v1/workspaces/personal/issues
 ```
 
 ### `token list`
@@ -425,6 +428,73 @@ Example:
 ```bash
 issue-tracker token revoke --workspace personal 01HXAMPLE0000000000000000
 ```
+
+## Agent Alignment Review Commands
+
+Agent Alignment Review attaches a review record to an issue so agents can submit what they changed, with evidence, and a separate reviewer can approve or request changes. It is the MVP control-plane workflow for answering: what work did the agent take, what authority did it use, and what must a human approve?
+
+HTTP/MCP tokens need `alignment:read` for read operations and `alignment:write` for submit/decide operations. The CLI runs as the local system actor but exposes the same review shape.
+
+### `alignment get`
+
+Gets an issue's Agent Alignment Review.
+
+```bash
+issue-tracker alignment get <ISSUE_KEY> --workspace <WORKSPACE>
+issue-tracker --json alignment get CORE-1 --workspace personal
+```
+
+### `alignment submit`
+
+Submits or replaces the current Agent Alignment Review for an issue.
+
+```bash
+issue-tracker alignment submit <ISSUE_KEY> \
+  --workspace <WORKSPACE> \
+  --summary <SUMMARY> \
+  [--evidence <JSON_OBJECT>] \
+  [--notes <JSON_OBJECT>]
+```
+
+Options:
+
+- `--workspace <WORKSPACE>`: Workspace name or id.
+- `--summary <SUMMARY>`: Required concise review summary.
+- `--evidence <JSON_OBJECT>`: Evidence JSON object, such as tests, diffs, logs, or links. Default: `{}`.
+- `--notes <JSON_OBJECT>`: Notes JSON object for policy, ADR, docs, or code consistency. Default: `{}`.
+
+Example:
+
+```bash
+issue-tracker alignment submit CORE-1 --workspace personal \
+  --summary "Agent completed the scoped change" \
+  --evidence '{"tests":["cargo test"],"diff":"git diff"}' \
+  --notes '{"policy":"no self approval"}'
+```
+
+### `alignment decide`
+
+Records a reviewer decision. Valid decisions are `approved`, `changes_requested`, `rejected`, and `needs_review`.
+
+```bash
+issue-tracker alignment decide <ISSUE_KEY> \
+  --workspace <WORKSPACE> \
+  --decision <DECISION> \
+  [--rationale <RATIONALE>]
+```
+
+Example:
+
+```bash
+issue-tracker alignment decide CORE-1 --workspace personal \
+  --decision approved \
+  --rationale "Evidence matches the requested scope"
+```
+
+Notes:
+
+- The actor that submitted a review cannot decide the same review through HTTP/MCP; use a separate reviewer actor/token for the real approval loop.
+- Review submissions and decisions are recorded as issue events (`alignment_review.submitted`, `alignment_review.updated`, `alignment_review.decided`).
 
 ## Database Commands
 

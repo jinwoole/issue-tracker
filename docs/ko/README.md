@@ -1,8 +1,8 @@
 # Issue Tracker
 
-**Issue Tracker는 AI 에이전트가 CLI, HTTP, MCP로 안전하게 사용할 수 있는 로컬 이슈 백엔드입니다.**
+**Issue Tracker는 코딩 에이전트를 위한 local-first, issue-based control plane입니다.**
 
-코딩 에이전트, CI 봇, 로컬 자동화가 이슈를 만들고 갱신해야 하지만 넓은 SaaS 권한을 주고 싶지 않을 때 사용합니다. 상태는 SQLite에 남고, 각 actor는 스코프가 제한된 토큰을 사용하며, 모든 변경은 append-only 이벤트로 기록됩니다.
+코딩 에이전트, CI 봇, 로컬 자동화가 이슈를 만들고 갱신해야 하지만 넓은 SaaS 권한을 주고 싶지 않을 때 사용합니다. 핵심 질문은 **agent가 어떤 일을 맡았고, 어떤 권한으로 바꿨고, 사람이 무엇을 승인해야 하는가?**입니다. 상태는 SQLite에 남고, 각 actor는 스코프가 제한된 토큰을 사용하며, 모든 변경은 append-only 이벤트로 기록됩니다.
 
 [📖 English](../../README.md) · [5분 MCP quickstart](../guide/agent-mcp-quickstart.md)
 
@@ -11,7 +11,7 @@
 - **단일 로컬 바이너리**: CLI, REST API, Streamable HTTP MCP를 함께 제공합니다.
 - **로컬 SQLite 상태**: `.issue-tracker/` 디렉터리에 저장됩니다.
 - **Actor-scoped token**: 사람, 서비스, 에이전트별 권한을 분리합니다.
-- **MCP 도구**: `actor.me`, 이슈 검색/조회/생성/수정/상태변경/댓글 도구를 제공합니다.
+- **MCP 도구**: `actor.me`, 이슈 검색/조회/생성/수정/상태변경/댓글, Agent Alignment Review 도구를 제공합니다.
 - **감사 기록**: `event:read` 스코프가 있으면 `issue.get({"include_events": true})`로 이슈 변경 이력을 확인할 수 있습니다.
 
 ## 빠른 시작: 로컬 MCP 이슈 서버 실행
@@ -52,6 +52,8 @@ export ISSUE_TRACKER_BIN="$PWD/target/release/issue-tracker"
   --scope event:read \
   --scope project:read \
   --scope actor:read \
+  --scope alignment:read \
+  --scope alignment:write \
   > /tmp/issue-tracker-token.json
 
 export ISSUE_TRACKER_MCP_TOKEN="$(python3 -c 'import json; print(json.load(open("/tmp/issue-tracker-token.json"))["token"])')"
@@ -79,25 +81,35 @@ cd /path/to/issue-tracker
 
 ```bash
 curl -fsS -X POST http://127.0.0.1:8787/mcp \
-  -H "Authorization: Bearer $ISSUE_TRACKER_MCP_TOKEN" \
+  -H "Authorization: Bearer ${ISSUE_TRACKER_MCP_TOKEN}" \
   -H "Accept: application/json, text/event-stream" \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
-예상 결과는 HTTP 200과 JSON-RPC `result.tools` 배열입니다. 토큰 스코프에 따라 `actor.me`, `issue.search`, `issue.get`, `issue.create`, `issue.update`, `issue.comment` 등이 표시됩니다.
+예상 결과는 HTTP 200과 JSON-RPC `result.tools` 배열입니다. 토큰 스코프에 따라 `actor.me`, `issue.search`, `issue.get`, `issue.create`, `issue.update`, `issue.comment`, `alignment.get`, `alignment.submit`, `alignment.decide` 등이 표시됩니다.
 
-에이전트 클라이언트에는 다음과 같이 요청해 보세요.
+에이전트 클라이언트에는 Agent Alignment Review 흐름을 요청해 보세요.
 
-> Issue Tracker MCP 도구로 본인 actor를 확인하고, CORE 이슈를 검색한 뒤 테스트 이슈를 만들고, 본문을 수정하고, 댓글을 추가하고, 상태를 done으로 바꾼 다음 `include_events: true`로 다시 조회해서 로컬 감사 기록을 확인해 주세요.
+> Issue Tracker MCP 도구로 본인 actor를 확인하고, CORE 이슈를 검색한 뒤 테스트 이슈를 만들고, 본문을 수정하고, 댓글을 추가하고, evidence/notes와 함께 Agent Alignment Review를 제출하고, 독립 reviewer decision을 요청한 다음, 상태를 done으로 바꾸고 `include_events: true`로 다시 조회해서 로컬 감사 기록을 확인해 주세요.
 
 별도의 `issue.events` MCP 도구는 없습니다. 이슈 이벤트는 `issue.get({"include_events": true})`로 조회합니다.
 
+## Agent Alignment Review MVP
+
+Agent Alignment Review는 이슈에 붙는 검토 기록입니다. 에이전트가 맡은 일, 변경 근거, 정책/문서/코드 일치 여부를 제출하고, 별도 사람 또는 reviewer actor가 승인 여부를 결정합니다.
+
+- **Scopes**: `alignment:read`는 `alignment.get`, `alignment:write`는 `alignment.submit`과 `alignment.decide`에 필요합니다.
+- **MCP**: `alignment.submit`에는 `key`, `summary`, 선택적 `evidence`, `notes`를 보냅니다. `alignment.decide`에는 `key`, `decision`, 선택적 `rationale`을 보냅니다.
+- **HTTP**: `GET/PUT /api/v1/workspaces/{workspace}/issues/{issue_key}/alignment`, `POST /api/v1/workspaces/{workspace}/issues/{issue_key}/alignment/decision`.
+- **CLI**: `issue-tracker alignment get|submit|decide ... --workspace <workspace>`.
+- **안전 규칙**: 제출 actor는 자신의 alignment review를 직접 승인할 수 없습니다. 실제 승인 흐름에서는 별도 reviewer actor/token을 사용하세요.
+
 ## 에이전트 클라이언트 연결
 
-- **Hermes Agent**: `~/.hermes/config.yaml`에 HTTP MCP server를 추가하고 `Authorization: Bearer YOUR_TOKEN` 헤더를 설정한 뒤 Hermes를 재시작합니다.
+- **Hermes Agent**: `~/.hermes/config.yaml`에 HTTP MCP server를 추가하고 `Authorization: "Bearer ${ISSUE_TRACKER_MCP_TOKEN}"` 헤더를 설정한 뒤 Hermes를 재시작합니다.
 - **Codex**: `codex mcp add issue-tracker --url http://127.0.0.1:8787/mcp --bearer-token-env-var ISSUE_TRACKER_MCP_TOKEN`를 사용합니다.
-- **Claude Code 또는 다른 MCP client**: Streamable HTTP/HTTP transport를 `http://127.0.0.1:8787/mcp`로 설정하고 매 요청에 `Authorization: Bearer YOUR_TOKEN`을 보냅니다.
+- **Claude Code 또는 다른 MCP client**: Streamable HTTP/HTTP transport를 `http://127.0.0.1:8787/mcp`로 설정하고 매 요청에 `Authorization: Bearer ${ISSUE_TRACKER_MCP_TOKEN}`를 보냅니다.
 
 ## 현재 제한
 
@@ -115,7 +127,7 @@ Issue Tracker는 현재 로컬/헤드리스 도구입니다. Hosted control plan
 
 ```bash
 curl -fsS -X POST http://127.0.0.1:8787/api/v1/workspaces/my-workspace/issues \
-  -H "Authorization: Bearer $ISSUE_TRACKER_MCP_TOKEN" \
+  -H "Authorization: Bearer ${ISSUE_TRACKER_MCP_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{"title": "테스트 이슈", "body": "로컬 HTTP API로 생성"}'
 ```

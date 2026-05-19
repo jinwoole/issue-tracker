@@ -59,7 +59,14 @@ The authoritative validation list lives in `src/support.rs::valid_scope`:
 - `export:run`
 - `event:read`
 - `external:write`
+- `alignment:read`
+- `alignment:write`
 - `admin:all`
+
+Alignment scopes are issue-attached review scopes:
+
+- `alignment:read` authorizes reading an issue's Agent Alignment Review over HTTP and MCP (`GET /api/v1/workspaces/{workspace}/issues/{issue_key}/alignment`, `alignment.get`). It does not imply submit or decision authority, and project allowlists still apply before a review is returned.
+- `alignment:write` authorizes submitting/updating an issue's Agent Alignment Review and recording an independent review decision over HTTP and MCP (`PUT /api/v1/workspaces/{workspace}/issues/{issue_key}/alignment`, `POST /api/v1/workspaces/{workspace}/issues/{issue_key}/alignment/decision`, `alignment.submit`, `alignment.decide`). Submitters cannot decide their own review, and forbidden/self-approval decision attempts must not mutate review state or emit `alignment_review.decided` events.
 
 ## Transport requirements
 
@@ -77,6 +84,8 @@ The authoritative validation list lives in `src/support.rs::valid_scope`:
 - Invalid token cannot read protected data.
 - Read-only token cannot create/update/comment/status-change/archive/write external refs.
 - `issue:update` cannot write external refs without `external:write`.
+- `alignment:read` cannot submit/update or decide an alignment review.
+- `alignment:write` cannot bypass project allowlists or approve/reject/request changes on the submitter's own review.
 - Revoked token cannot read or mutate over HTTP or MCP.
 - Expired token cannot read or mutate over HTTP or MCP.
 - Disabled actor cannot read or mutate over HTTP or MCP, even if the token has the requested scope.
@@ -86,7 +95,7 @@ The authoritative validation list lives in `src/support.rs::valid_scope`:
 
 ## Current focused gaps
 
-The acceptance suite covers the common issue lifecycle, token delegation, disabled/revoked/expired auth failures, MCP scope metadata, OpenAPI route coverage, allowlist filtering, external-write separation, and duplicate-link phantom-event protection. Remaining high-value gaps are direct forbidden-scope checks for HTTP-only administrative surfaces (`project:manage`, `actor:manage`, `label:manage`, `export:run`) and event assertions for actor/token/project/config mutations.
+The acceptance suite covers the common issue lifecycle, token delegation, disabled/revoked/expired auth failures, MCP scope metadata, OpenAPI route coverage, allowlist filtering, external-write separation, Agent Alignment Review read/write scope enforcement plus self-approval protection, and duplicate-link/forbidden-alignment phantom-event protection. Remaining high-value gaps are direct forbidden-scope checks for HTTP-only administrative surfaces (`project:manage`, `actor:manage`, `label:manage`, `export:run`) and event assertions for actor/token/project/config mutations.
 
 ## Product invariant
 

@@ -2,13 +2,13 @@
 
 ## One-line positioning
 
-Issue Tracker is a local-first, single-binary, MCP-native issue system for AI agents and automation.
+Issue Tracker is a local-first, issue-based control plane for coding agents.
 
 ## Founder-style thesis
 
 The first wave of agent tooling treated task state as either SaaS project-management data, a markdown checklist, or opaque agent memory. None of those is the right primitive for autonomous local agents that need to coordinate work, mutate state safely, and leave an audit trail.
 
-Issue Tracker should be the boring, inspectable substrate that sits next to the codebase: one binary, one SQLite file, one server, explicit actor identities, scoped tokens, and append-only events.
+Issue Tracker should be the boring, inspectable substrate that sits next to the codebase: one binary, one SQLite file, one server, explicit actor identities, scoped tokens, append-only events, and a review record that answers: agent가 어떤 일을 맡았고, 어떤 권한으로 바꿨고, 사람이 무엇을 승인해야 하는가?
 
 ## First user
 
@@ -37,18 +37,27 @@ AI agents need a task substrate that is:
 
 Traditional trackers optimize for human planning, notifications, dashboards, and cross-org reporting. Issue Tracker should optimize for **agent-native coordination and auditability**.
 
-## Killer workflow
+## Killer workflow: Agent Alignment Review
 
 A developer starts from zero and, in under five minutes:
 
 1. Downloads or builds one binary.
 2. Runs `issue-tracker init --name my-workspace --project CORE`.
-3. Creates a scoped actor token for an agent or service.
-4. Starts `issue-tracker serve --addr 127.0.0.1:8787`.
+3. Creates scoped actor tokens for an agent and an independent reviewer.
+4. Starts `issue-tracker serve --addr 127.0.0.1:8787 --require-token`.
 5. Connects Hermes, Codex, Claude Code, or another MCP client to `POST /mcp`.
-6. The agent creates, reads, updates, comments on, links, and audits issues with every mutation recorded as an event.
+6. The agent creates or updates an issue, submits `alignment.submit` with evidence and notes, and a separate human/reviewer records `alignment.decide`.
+7. The user inspects `issue.get({"include_events": true})` or issue events to verify every mutation and review decision locally.
 
-The demo moment should be: "I gave an agent a scoped token, it planned work into issues, updated one, and I can inspect every state transition locally."
+The demo moment should be: "I gave an agent a scoped token, it did work in an issue, submitted an alignment review with evidence, and a separate reviewer approved exactly what changed."
+
+### Alignment scopes and surfaces
+
+- `alignment:read`: discover/call `alignment.get` and read issue-attached alignment review state.
+- `alignment:write`: discover/call `alignment.submit` and `alignment.decide`, or use the matching HTTP and CLI write operations.
+- HTTP routes: `GET/PUT /api/v1/workspaces/{workspace}/issues/{issue_key}/alignment` and `POST /api/v1/workspaces/{workspace}/issues/{issue_key}/alignment/decision`.
+- CLI commands: `issue-tracker alignment get`, `issue-tracker alignment submit`, and `issue-tracker alignment decide`.
+- Guardrail: the actor that submitted a review cannot decide its own review.
 
 ## Why this has to be agent-native
 

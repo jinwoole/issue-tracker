@@ -60,6 +60,14 @@ pub(crate) async fn serve_http(mut state: AppState, addr: SocketAddr) -> Result<
             post(http_set_workspace_external),
         )
         .route(
+            "/api/v1/workspaces/:workspace/issues/:issue_key/alignment",
+            get(http_get_workspace_alignment).put(http_submit_workspace_alignment),
+        )
+        .route(
+            "/api/v1/workspaces/:workspace/issues/:issue_key/alignment/decision",
+            post(http_decide_workspace_alignment),
+        )
+        .route(
             "/api/v1/workspaces/:workspace/issues/:issue_key/comments",
             get(http_list_workspace_comments).post(http_add_workspace_comment),
         )
@@ -335,6 +343,39 @@ async fn http_set_workspace_external(
     let ctx = require_auth_in_workspace(&state, &headers, "external:write", &workspace).await?;
     Ok(Json(
         set_external_refs(&state, &ctx, &issue_key, input.external).await?,
+    ))
+}
+
+async fn http_get_workspace_alignment(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((workspace, issue_key)): AxumPath<(String, String)>,
+) -> HttpResult<AlignmentReviewView> {
+    let ctx = require_auth_in_workspace(&state, &headers, "alignment:read", &workspace).await?;
+    Ok(Json(get_alignment_review(&state, &ctx, &issue_key).await?))
+}
+
+async fn http_submit_workspace_alignment(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((workspace, issue_key)): AxumPath<(String, String)>,
+    Json(input): Json<AlignmentSubmitInput>,
+) -> HttpResult<AlignmentReviewView> {
+    let ctx = require_auth_in_workspace(&state, &headers, "alignment:write", &workspace).await?;
+    Ok(Json(
+        submit_alignment_review(&state, &ctx, &issue_key, input).await?,
+    ))
+}
+
+async fn http_decide_workspace_alignment(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((workspace, issue_key)): AxumPath<(String, String)>,
+    Json(input): Json<AlignmentDecisionInput>,
+) -> HttpResult<AlignmentReviewView> {
+    let ctx = require_auth_in_workspace(&state, &headers, "alignment:write", &workspace).await?;
+    Ok(Json(
+        decide_alignment_review(&state, &ctx, &issue_key, input).await?,
     ))
 }
 

@@ -82,6 +82,17 @@ pub(crate) fn openapi_doc() -> Value {
         json!({"post": op(&["external:write"], "Issue", Some("ExternalInput"), vec![path_param("workspace"), path_param("issue_key")], false)}),
     );
     paths.insert(
+        "/api/v1/workspaces/{workspace}/issues/{issue_key}/alignment".to_string(),
+        json!({
+            "get": op(&["alignment:read"], "AlignmentReview", None, vec![path_param("workspace"), path_param("issue_key")], false),
+            "put": op(&["alignment:write"], "AlignmentReview", Some("AlignmentSubmitInput"), vec![path_param("workspace"), path_param("issue_key")], false)
+        }),
+    );
+    paths.insert(
+        "/api/v1/workspaces/{workspace}/issues/{issue_key}/alignment/decision".to_string(),
+        json!({"post": op(&["alignment:write"], "AlignmentReview", Some("AlignmentDecisionInput"), vec![path_param("workspace"), path_param("issue_key")], false)}),
+    );
+    paths.insert(
         "/api/v1/workspaces/{workspace}/issues/{issue_key}/comments".to_string(),
         json!({
             "get": op(&["issue:read"], "CommentPage", None, vec![path_param("workspace"), path_param("issue_key")], true),
@@ -342,6 +353,7 @@ fn schemas() -> Value {
         "Project": {"type": "object", "properties": {"id": {"type": "string"}, "key": {"type": "string"}, "name": {"type": "string"}, "status": {"type": "string"}, "next_issue_number": {"type": "integer"}, "created_at": {"type": "string"}, "updated_at": {"type": "string"}, "metadata": {"type": "object"}}},
         "Issue": {"type": "object", "required": ["id", "key", "project", "number", "title", "status", "created_at", "updated_at"], "properties": {"id": {"type": "string"}, "key": {"type": "string"}, "project": {"type": "string"}, "number": {"type": "integer"}, "title": {"type": "string"}, "body": {"type": "string"}, "status": {"type": "string"}, "priority": {"type": ["string", "null"]}, "labels": {"type": "array", "items": {"type": "string"}}, "assignee": {"oneOf": [schema_ref("UserLite"), {"type": "null"}]}, "reporter": {"oneOf": [schema_ref("ActorLite"), {"type": "null"}]}, "external": {"type": "object"}, "metadata": {"type": "object"}, "created_at": {"type": "string"}, "updated_at": {"type": "string"}, "closed_at": {"type": ["string", "null"]}, "archived_at": {"type": ["string", "null"]}}},
         "Comment": {"type": "object", "properties": {"id": {"type": "string"}, "issue_key": {"type": "string"}, "author": schema_ref("ActorLite"), "body": {"type": "string"}, "created_at": {"type": "string"}, "updated_at": {"type": ["string", "null"]}, "archived_at": {"type": ["string", "null"]}, "metadata": {"type": "object"}, "external": {"type": "object"}}},
+        "AlignmentReview": {"type": "object", "required": ["id", "issue_key", "status", "summary", "evidence", "notes", "submitted_by", "submitted_at", "updated_at", "metadata"], "properties": {"id": {"type": "string"}, "issue_key": {"type": "string"}, "status": {"type": "string", "enum": ["submitted", "approved", "changes_requested", "rejected", "needs_review"]}, "summary": {"type": "string"}, "evidence": {"type": "object"}, "notes": {"type": "object"}, "decision": {"type": ["string", "null"], "enum": ["approved", "changes_requested", "rejected", "needs_review", null]}, "rationale": {"type": ["string", "null"]}, "submitted_by": schema_ref("ActorLite"), "decided_by": {"oneOf": [schema_ref("ActorLite"), {"type": "null"}]}, "submitted_at": {"type": "string"}, "updated_at": {"type": "string"}, "decided_at": {"type": ["string", "null"]}, "metadata": {"type": "object"}}},
         "Event": {"type": "object", "properties": {"id": {"type": "string"}, "project": {"type": ["string", "null"]}, "entity_type": {"type": "string"}, "entity_id": {"type": "string"}, "issue_key": {"type": ["string", "null"]}, "actor": schema_ref("ActorLite"), "action": {"type": "string"}, "payload": {"type": "object"}, "created_at": {"type": "string"}, "request_id": {"type": ["string", "null"]}, "external": {"type": "object"}}},
         "Label": {"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}, "color": {"type": ["string", "null"]}, "description": {"type": ["string", "null"]}, "created_at": {"type": "string"}, "updated_at": {"type": "string"}, "metadata": {"type": "object"}}},
         "Link": {"type": "object", "properties": {"id": {"type": "string"}, "source": {"type": "string"}, "target": {"type": "string"}, "link_type": {"type": "string"}, "created_at": {"type": "string"}, "created_by": schema_ref("ActorLite"), "metadata": {"type": "object"}}},
@@ -365,6 +377,8 @@ fn schemas() -> Value {
         "IssueLabelInput": {"type": "object", "required": ["label"], "properties": {"label": {"type": "string"}}},
         "LinkInput": {"type": "object", "required": ["target", "link_type"], "properties": {"target": {"type": "string"}, "link_type": {"type": "string", "enum": ["blocks", "relates_to", "duplicate_of", "split_from"]}, "metadata": {"type": "object"}}},
         "ExternalInput": {"type": "object", "additionalProperties": true},
+        "AlignmentSubmitInput": {"type": "object", "required": ["summary"], "properties": {"summary": {"type": "string"}, "evidence": {"type": "object", "default": {}}, "notes": {"type": "object", "default": {}}, "metadata": {"type": "object", "default": {}}}},
+        "AlignmentDecisionInput": {"type": "object", "required": ["decision"], "properties": {"decision": {"type": "string", "enum": ["approved", "changes_requested", "rejected", "needs_review"]}, "rationale": {"type": ["string", "null"]}, "metadata": {"type": "object", "default": {}}}},
         "CreateActorInput": {"type": "object", "required": ["kind", "handle", "display_name"], "properties": {"kind": {"type": "string", "enum": ["human", "agent", "service", "system"]}, "handle": {"type": "string"}, "display_name": {"type": "string"}, "user": {"type": ["string", "null"]}, "workspace": {"type": ["string", "null"]}, "metadata": {"type": "object"}}},
         "CreateUserInput": {"type": "object", "required": ["handle", "display_name"], "properties": {"handle": {"type": "string"}, "display_name": {"type": "string"}, "workspace": {"type": ["string", "null"]}}},
         "CreateWorkspaceInput": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}, "project": {"type": "string", "default": "CORE"}}},

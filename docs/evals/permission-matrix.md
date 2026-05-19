@@ -27,6 +27,8 @@ This matrix is the review checklist for HTTP and MCP authorization. Keep it alig
 | `export:run` | Export issuepack/jsonl | none | Export must respect project allowlists | Route scope is documented; focused allowlist/forbidden export coverage remains a gap |
 | `event:read` | List workspace/issue events | `issue.get` with `include_events: true`; `issue-tracker://issue/{key}/events` resource; prompt completion context | Project allowlist filters before pagination; forbidden without event scope; no phantom events on failed mutations. Sprint 002 has no separate `issue.events` MCP tool. | `event_listing_respects_project_allowlists`, `allowlist_filtering_happens_before_pagination`, `duplicate_issue_link_does_not_record_phantom_event`, `serve_exposes_http_mcp_and_returns_json_rpc_errors` |
 | `external:write` | Update issue external refs | `issue.set_external` | `issue:update` must not write external refs; URL/ref validation failures should not mutate | `external_updates_require_external_scope_not_issue_update_scope`, `invalid_cursor_sort_and_import_payloads_fail_loudly`, `serve_exposes_http_mcp_and_returns_json_rpc_errors` |
+| `alignment:read` | Get issue alignment review | `alignment.get` | Does not imply submit/decide; issue project allowlist still applies before the review is returned | `alignment_review_flow_enforces_scopes_self_approval_and_mcp_visibility` |
+| `alignment:write` | Submit/update issue alignment review; decide submitted alignment review | `alignment.submit`, `alignment.decide` | Submitter cannot approve/reject/request changes on their own review; read-only token cannot submit or decide; forbidden/self-approval decisions must not mutate review state or emit decision events | `alignment_review_flow_enforces_scopes_self_approval_and_mcp_visibility` |
 | `admin:all` | Superset authorization for privileged local/owner flows | none | Must not be delegable by non-owner token; should still preserve attribution | `http_token_management_is_limited_to_self_and_cannot_escalate` |
 
 ## Cross-cutting cases
@@ -41,6 +43,8 @@ This matrix is the review checklist for HTTP and MCP authorization. Keep it alig
 | Project allowlist | Blocks direct access outside allowed projects and filters list/event pages before pagination | `authz_enforces_roles_project_allowlists_and_disabled_actors`, `event_listing_respects_project_allowlists`, `allowlist_filtering_happens_before_pagination` |
 | HTTP/MCP consistency | MCP tool list exposes `_meta.requiredScope`; MCP calls enforce the same scopes as HTTP for shared operations | `serve_exposes_http_mcp_and_returns_json_rpc_errors` |
 | OpenAPI consistency | Every Axum route is documented with real method and required scopes/security state | `openapi_documents_real_methods_and_scopes`, `source_route_parser_covers_expected_public_routes` |
+| Alignment self-approval invariant | The actor that submitted an alignment review cannot decide that same review, even with `alignment:write` | `alignment_review_flow_enforces_scopes_self_approval_and_mcp_visibility` |
+| Forbidden mutation no-event invariant | Any forbidden or validation-failed mutation must leave domain state unchanged and must not append success events; alignment decision failures must not emit `alignment_review.decided` | `duplicate_issue_link_does_not_record_phantom_event`, `external_updates_require_external_scope_not_issue_update_scope`, `alignment_review_flow_enforces_scopes_self_approval_and_mcp_visibility` |
 
 ## Current review gaps
 

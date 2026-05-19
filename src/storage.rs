@@ -207,6 +207,28 @@ CREATE TABLE IF NOT EXISTS events (
   FOREIGN KEY(issue_id) REFERENCES issues(issue_id),
   FOREIGN KEY(actor_id) REFERENCES actors(actor_id)
 );
+CREATE TABLE IF NOT EXISTS alignment_reviews (
+  review_id TEXT PRIMARY KEY,
+  issue_id TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  evidence_json TEXT NOT NULL DEFAULT '{}',
+  notes_json TEXT NOT NULL DEFAULT '{}',
+  decision TEXT,
+  rationale TEXT,
+  submitted_by_actor_id TEXT NOT NULL,
+  decided_by_actor_id TEXT,
+  submitted_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  decided_at TEXT,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  CHECK(status IN ('submitted', 'approved', 'changes_requested', 'rejected', 'needs_review')),
+  CHECK(decision IS NULL OR decision IN ('approved', 'changes_requested', 'rejected', 'needs_review')),
+  CHECK(decided_by_actor_id IS NULL OR decided_by_actor_id != submitted_by_actor_id),
+  FOREIGN KEY(issue_id) REFERENCES issues(issue_id),
+  FOREIGN KEY(submitted_by_actor_id) REFERENCES actors(actor_id),
+  FOREIGN KEY(decided_by_actor_id) REFERENCES actors(actor_id)
+);
 CREATE TABLE IF NOT EXISTS config_snapshots (
   config_snapshot_id TEXT PRIMARY KEY,
   workspace_id TEXT NOT NULL,
@@ -234,6 +256,8 @@ CREATE INDEX IF NOT EXISTS idx_comments_issue ON comments(issue_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_events_issue ON events(issue_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_events_actor ON events(actor_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_events_request ON events(request_id);
+CREATE INDEX IF NOT EXISTS idx_alignment_reviews_issue ON alignment_reviews(issue_id);
+CREATE INDEX IF NOT EXISTS idx_alignment_reviews_submitted_by ON alignment_reviews(submitted_by_actor_id);
 CREATE INDEX IF NOT EXISTS idx_issue_links_source ON issue_links(source_issue_id);
 CREATE INDEX IF NOT EXISTS idx_issue_links_target ON issue_links(target_issue_id);
 CREATE INDEX IF NOT EXISTS idx_tokens_actor ON tokens(actor_id);

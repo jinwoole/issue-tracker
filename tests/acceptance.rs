@@ -100,6 +100,7 @@ fn routed_http_operations() -> Vec<(String, &'static str)> {
         for (needle, method) in [
             ("get(", "get"),
             ("post(", "post"),
+            ("put(", "put"),
             ("patch(", "patch"),
             ("delete(", "delete"),
         ] {
@@ -126,6 +127,10 @@ fn source_route_parser_covers_expected_public_routes() {
     assert!(operations.contains(&("/openapi.json".to_string(), "get")));
     assert!(operations.contains(&("/api/v1/auth/me".to_string(), "get")));
     assert!(operations.contains(&("/api/v1/workspaces/{workspace}/issues".to_string(), "post",)));
+    assert!(operations.contains(&(
+        "/api/v1/workspaces/{workspace}/issues/{issue_key}/alignment".to_string(),
+        "put",
+    )));
 }
 
 #[test]
@@ -2622,4 +2627,302 @@ fn cli_import_export_handles_jsonl_csv_and_issuepack_files() {
     assert!(pack.join("manifest.json").exists());
     assert!(pack.join("issues.jsonl").exists());
     assert!(pack.join("events.jsonl").exists());
+}
+
+#[tokio::test]
+async fn alignment_review_flow_enforces_scopes_self_approval_and_mcp_visibility() {
+    let tmp = TempDir::new().unwrap();
+    let workspace = workspace_arg(tmp.path());
+
+    init_workspace(&workspace);
+    create_project(&workspace, "APP");
+    create_actor(&workspace, "builder");
+    create_actor(&workspace, "founder");
+    set_actor_role(&workspace, "builder", "member");
+    set_actor_role(&workspace, "founder", "owner");
+
+    let builder = create_token(
+        &workspace,
+        "builder",
+        &[
+            "issue:read",
+            "issue:create",
+            "alignment:read",
+            "alignment:write",
+            "event:read",
+        ],
+        &["CORE"],
+    );
+    let founder = create_token(
+        &workspace,
+        "founder",
+        &[
+            "issue:read",
+            "issue:create",
+            "alignment:read",
+            "alignment:write",
+            "event:read",
+        ],
+        &["CORE"],
+    );
+    let read_only = create_token(
+        &workspace,
+        "founder",
+        &["issue:read", "alignment:read"],
+        &["CORE"],
+    );
+    let app_limited = create_token(
+        &workspace,
+        "founder",
+        &["issue:read", "alignment:read", "alignment:write"],
+        &["APP"],
+    );
+
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let mut server = spawn_server(&workspace, &addr);
+    wait_ready(port, &mut server).await;
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+
+    let created: Value = client
+        .post(format!("{base}/api/v1/workspaces/personal/issues"))
+        .bearer_auth(&builder)
+        .json(&json!({"project": "CORE", "title": "Review agent work"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["key"], "CORE-1");
+
+    let allowlist_denied = client
+        .put(format!(
+            "{base}/api/v1/workspaces/personal/issues/CORE-1/alignment"
+        ))
+        .bearer_auth(&app_limited)
+        .json(&json!({"summary": "Wrong project allowlist"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowlist_denied.status(), StatusCode::FORBIDDEN);
+
+    let review: Value = client
+        .put(format!(
+            "{base}/api/v1/workspaces/personal/issues/CORE-1/alignment"
+        ))
+        .bearer_auth(&builder)
+        .json(&json!({
+            "summary": "Builder changed the API surface and tests.",
+            "evidence": {"diff": "git diff", "tests": ["cargo test"]},
+            "notes": {"policy": "no self approval", "docs": "README updated"}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(review["status"], "submitted");
+    assert_eq!(review["submitted_by"]["handle"], "builder");
+    assert!(review["decided_by"].is_null());
+
+    for (id, name, arguments) in [
+        (
+            31,
+            "alignment.submit",
+            json!({"key": "CORE-1", "summary": "read-only direct MCP submit"}),
+        ),
+        (
+            32,
+            "alignment.decide",
+            json!({"key": "CORE-1", "decision": "approved", "rationale": "read-only direct MCP decide"}),
+        ),
+    ] {
+        let (status, response) = mcp_post(
+            &client,
+            &base,
+            &read_only,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["error"]["message"], "forbidden");
+        assert_eq!(response["error"]["data"]["code"], "forbidden");
+        assert_eq!(response["error"]["data"]["required"], "alignment:write");
+    }
+
+    let self_decide = client
+        .post(format!(
+            "{base}/api/v1/workspaces/personal/issues/CORE-1/alignment/decision"
+        ))
+        .bearer_auth(&builder)
+        .json(&json!({"decision": "approved", "rationale": "ship it"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(self_decide.status(), StatusCode::FORBIDDEN);
+
+    let forbidden = client
+        .post(format!(
+            "{base}/api/v1/workspaces/personal/issues/CORE-1/alignment/decision"
+        ))
+        .bearer_auth(&read_only)
+        .json(&json!({"decision": "approved", "rationale": "read-only token"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    let decision: Value = client
+        .post(format!(
+            "{base}/api/v1/workspaces/personal/issues/CORE-1/alignment/decision"
+        ))
+        .bearer_auth(&founder)
+        .json(&json!({"decision": "approved", "rationale": "Evidence matches scope."}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(decision["status"], "approved");
+    assert_eq!(decision["decision"], "approved");
+    assert_eq!(decision["decided_by"]["handle"], "founder");
+
+    let issue_after_approval: Value = client
+        .get(format!("{base}/api/v1/workspaces/personal/issues/CORE-1"))
+        .bearer_auth(&founder)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(issue_after_approval["status"], "open");
+
+    let updated_review: Value = client
+        .put(format!(
+            "{base}/api/v1/workspaces/personal/issues/CORE-1/alignment"
+        ))
+        .bearer_auth(&builder)
+        .json(&json!({
+            "summary": "Builder updated the evidence after approval.",
+            "evidence": {"diff": "git diff --stat", "tests": ["cargo test --test acceptance alignment_review_flow_enforces_scopes_self_approval_and_mcp_visibility"]},
+            "notes": {"policy": "decision must be re-reviewed"}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated_review["status"], "submitted");
+    assert!(updated_review["decision"].is_null());
+    assert!(updated_review["decided_by"].is_null());
+    assert!(updated_review["decided_at"].is_null());
+
+    let events: Value = client
+        .get(format!(
+            "{base}/api/v1/workspaces/personal/issues/CORE-1/events"
+        ))
+        .bearer_auth(&founder)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let actions: Vec<_> = events["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["action"].as_str().unwrap().to_string())
+        .collect();
+    assert!(actions.contains(&"alignment_review.submitted".to_string()));
+    assert!(actions.contains(&"alignment_review.decided".to_string()));
+    assert!(actions.contains(&"alignment_review.updated".to_string()));
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|action| action.as_str() == "alignment_review.decided")
+            .count(),
+        1
+    );
+
+    let (_, write_tools) = mcp_post(
+        &client,
+        &base,
+        &founder,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+    )
+    .await;
+    let write_tools = write_tools["result"]["tools"].as_array().unwrap();
+    for (name, scope) in [
+        ("alignment.get", "alignment:read"),
+        ("alignment.submit", "alignment:write"),
+        ("alignment.decide", "alignment:write"),
+    ] {
+        let tool = write_tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("missing MCP tool {name}"));
+        assert_eq!(tool["_meta"]["requiredScope"], scope);
+    }
+
+    let (_, tools) = mcp_post(
+        &client,
+        &base,
+        &read_only,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+    )
+    .await;
+    let tool_names: Vec<_> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(tool_names.contains(&"alignment.get".to_string()));
+    assert!(!tool_names.contains(&"alignment.submit".to_string()));
+    assert!(!tool_names.contains(&"alignment.decide".to_string()));
+
+    let (_, mcp_review) = mcp_post(
+        &client,
+        &base,
+        &read_only,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "alignment.get", "arguments": {"key": "CORE-1"}}
+        }),
+    )
+    .await;
+    assert_eq!(
+        mcp_review["result"]["structuredContent"]["status"],
+        "submitted"
+    );
+
+    server.kill().ok();
+    server.wait().ok();
 }

@@ -3,9 +3,9 @@
 [![Status](https://img.shields.io/badge/status-pre--v0.1-orange)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-**Issue Tracker runs a local issue backend that AI agents can safely use through CLI, HTTP, and MCP.**
+**A local-first, issue-based control plane for coding agents.**
 
-Use it when you want coding agents, CI bots, or local automation to create and update issues without giving them broad SaaS credentials. State stays in SQLite, each actor gets scoped tokens, and every mutation is recorded in an append-only event log.
+Use it when you need to answer: **what work did an agent take, what authority did it use to change state, and what must a human approve?** State stays in SQLite, each actor gets scoped tokens, and every mutation is recorded in an append-only event log.
 
 [📖 한국어](docs/ko/README.md) · [Five-minute MCP quickstart](docs/guide/agent-mcp-quickstart.md)
 
@@ -14,7 +14,7 @@ Use it when you want coding agents, CI bots, or local automation to create and u
 - **One local binary** for CLI, REST API, and Streamable HTTP MCP.
 - **Portable SQLite state** in a local `.issue-tracker/` directory.
 - **Actor-scoped tokens** for humans, services, and agents.
-- **MCP tools** for `actor.me`, issue search/get/create/update/status/comment, and external references when scoped.
+- **MCP tools** for `actor.me`, issue search/get/create/update/status/comment, external references, and Agent Alignment Review when scoped.
 - **Auditable changes** through `issue.get({"include_events": true})` when the token has `event:read`.
 
 ## Quick start: run a local MCP issue server
@@ -59,6 +59,8 @@ This creates `.issue-tracker/` in the current directory.
   --scope event:read \
   --scope project:read \
   --scope actor:read \
+  --scope alignment:read \
+  --scope alignment:write \
   > /tmp/issue-tracker-token.json
 
 export ISSUE_TRACKER_MCP_TOKEN="$(python3 -c 'import json; print(json.load(open("/tmp/issue-tracker-token.json"))["token"])')"
@@ -86,27 +88,27 @@ Run this from the terminal where `ISSUE_TRACKER_MCP_TOKEN` is set:
 
 ```bash
 curl -fsS -X POST http://127.0.0.1:8787/mcp \
-  -H "Authorization: Bearer $ISSUE_TRACKER_MCP_TOKEN" \
+  -H "Authorization: Bearer ${ISSUE_TRACKER_MCP_TOKEN}" \
   -H "Accept: application/json, text/event-stream" \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
-Expected result: HTTP 200 with a JSON-RPC `result.tools` array containing `actor.me`, `issue.search`, `issue.get`, and the write tools allowed by your token scopes.
+Expected result: HTTP 200 with a JSON-RPC `result.tools` array containing `actor.me`, `issue.search`, `issue.get`, and the write/alignment tools allowed by your token scopes.
 
 ### 6. Ask an MCP client to prove the loop
 
-After connecting Hermes, Codex, Claude Code, or another Streamable HTTP MCP client, try:
+After connecting Hermes, Codex, Claude Code, or another Streamable HTTP MCP client, try the alignment-review loop:
 
-> Use Issue Tracker MCP to identify yourself, search CORE issues, create one test issue, update it, add a comment, change its status to done, then fetch it with `include_events: true` so I can verify the audit trail.
+> Use Issue Tracker MCP to identify yourself, search CORE issues, create one test issue, update it, add a comment, submit an Agent Alignment Review with evidence, ask for a separate human decision, change its status to done, then fetch it with `include_events: true` so I can verify the audit trail.
 
 There is no separate `issue.events` MCP tool. Use `issue.get({"include_events": true})` to inspect issue events.
 
 ## Connect an agent client
 
-- **Hermes Agent:** add an HTTP MCP server in `~/.hermes/config.yaml` with `url: "http://127.0.0.1:8787/mcp"` and an `Authorization: Bearer $ISSUE_TRACKER_MCP_TOKEN` header, then restart Hermes.
+- **Hermes Agent:** add an HTTP MCP server in `~/.hermes/config.yaml` with `url: "http://127.0.0.1:8787/mcp"` and `Authorization: "Bearer ${ISSUE_TRACKER_MCP_TOKEN}"`, then restart Hermes.
 - **Codex:** run `codex mcp add issue-tracker --url http://127.0.0.1:8787/mcp --bearer-token-env-var ISSUE_TRACKER_MCP_TOKEN`.
-- **Claude Code or another MCP client:** configure Streamable HTTP/HTTP transport to `http://127.0.0.1:8787/mcp` and send an `Authorization: Bearer $ISSUE_TRACKER_MCP_TOKEN` header on each request.
+- **Claude Code or another MCP client:** configure Streamable HTTP/HTTP transport to `http://127.0.0.1:8787/mcp` and send `Authorization: Bearer ${ISSUE_TRACKER_MCP_TOKEN}` on each request.
 
 For the full setup, see [Five-minute MCP quickstart for agent clients](docs/guide/agent-mcp-quickstart.md).
 
@@ -117,6 +119,17 @@ For the full setup, see [Five-minute MCP quickstart for agent clients](docs/guid
 - **Actor:** a human, service, or agent identity that owns mutations.
 - **Token scope:** the permission set that controls both tool discovery and tool calls.
 - **Event log:** append-only history for issue changes, comments, links, and status updates.
+- **Agent Alignment Review:** an issue-attached review record where an agent submits scope, evidence, and notes, and a separate reviewer records `approved`, `changes_requested`, `rejected`, or `needs_review`.
+
+## Agent Alignment Review MVP
+
+The first killer workflow is Agent Alignment Review: agents do work in issues, submit evidence, and a human or independent reviewer decides whether the work is aligned with the requested scope.
+
+- **Scopes:** `alignment:read` allows `alignment.get`; `alignment:write` allows `alignment.submit` and `alignment.decide`. Normal issue work still needs `issue:*` scopes, and audit inspection still needs `event:read`.
+- **MCP:** call `alignment.submit` with `key`, `summary`, optional `evidence`, and optional `notes`; call `alignment.decide` with `key`, `decision`, and optional `rationale`.
+- **HTTP:** `GET/PUT /api/v1/workspaces/{workspace}/issues/{issue_key}/alignment` and `POST /api/v1/workspaces/{workspace}/issues/{issue_key}/alignment/decision`.
+- **CLI:** `issue-tracker alignment get|submit|decide ... --workspace <workspace>` for local review operations without an HTTP client.
+- **Safety rule:** the submitter cannot approve their own alignment review; use a separate actor/token for the reviewer.
 
 ## Current limitations
 
@@ -138,7 +151,7 @@ Create an issue over HTTP:
 
 ```bash
 curl -fsS -X POST http://127.0.0.1:8787/api/v1/workspaces/my-workspace/issues \
-  -H "Authorization: Bearer $ISSUE_TRACKER_MCP_TOKEN" \
+  -H "Authorization: Bearer ${ISSUE_TRACKER_MCP_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{"title": "Test issue", "body": "Created through the local HTTP API"}'
 ```

@@ -297,6 +297,27 @@ fn mcp_tool_specs() -> Vec<McpToolSpec> {
             action: Action::ExternalWrite,
             schema: mcp_schema_issue_external,
         },
+        McpToolSpec {
+            name: "alignment.get",
+            description: "Get an issue's Agent Alignment Review",
+            scope: "alignment:read",
+            action: Action::AlignmentRead,
+            schema: mcp_schema_alignment_get,
+        },
+        McpToolSpec {
+            name: "alignment.submit",
+            description: "Submit or update an Agent Alignment Review",
+            scope: "alignment:write",
+            action: Action::AlignmentWrite,
+            schema: mcp_schema_alignment_submit,
+        },
+        McpToolSpec {
+            name: "alignment.decide",
+            description: "Record an independent decision on an Agent Alignment Review",
+            scope: "alignment:write",
+            action: Action::AlignmentWrite,
+            schema: mcp_schema_alignment_decide,
+        },
     ]
 }
 
@@ -346,7 +367,7 @@ fn mcp_tool(state: &AppState, spec: McpToolSpec) -> Tool {
 }
 
 fn tool_annotations(action: Action) -> ToolAnnotations {
-    let read_only = matches!(action, Action::IssueRead);
+    let read_only = matches!(action, Action::IssueRead | Action::AlignmentRead);
     ToolAnnotations::new()
         .read_only(read_only)
         .destructive(!read_only)
@@ -794,6 +815,43 @@ fn mcp_issue_query_from_uri(uri: &str) -> Result<ListQuery> {
     Ok(query)
 }
 
+fn mcp_schema_alignment_get(_state: &AppState) -> Value {
+    json!({
+        "type": "object",
+        "required": ["key"],
+        "properties": {
+            "key": {"type": "string", "description": "Issue key, for example CORE-1."}
+        }
+    })
+}
+
+fn mcp_schema_alignment_submit(_state: &AppState) -> Value {
+    json!({
+        "type": "object",
+        "required": ["key", "summary"],
+        "properties": {
+            "key": {"type": "string", "description": "Issue key, for example CORE-1."},
+            "summary": {"type": "string", "description": "Alignment review summary."},
+            "evidence": {"type": "object", "description": "Evidence JSON, such as diffs, tests, logs, links."},
+            "notes": {"type": "object", "description": "Policy/ADR/docs/code consistency notes."},
+            "metadata": {"type": "object"}
+        }
+    })
+}
+
+fn mcp_schema_alignment_decide(_state: &AppState) -> Value {
+    json!({
+        "type": "object",
+        "required": ["key", "decision"],
+        "properties": {
+            "key": {"type": "string", "description": "Issue key, for example CORE-1."},
+            "decision": {"type": "string", "enum": ["approved", "changes_requested", "rejected", "needs_review"]},
+            "rationale": {"type": "string"},
+            "metadata": {"type": "object"}
+        }
+    })
+}
+
 async fn mcp_tool_call(
     state: &AppState,
     ctx: &AuthContext,
@@ -937,6 +995,40 @@ async fn mcp_tool_call(
             }
             Ok(mcp_tool_result(
                 &set_external_refs(state, ctx, &key, external).await?,
+            )?)
+        }
+        "alignment.get" => {
+            ensure_scope(ctx, "alignment:read").map_err(anyhow_from_tracker)?;
+            let key = args
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("key is required"))?;
+            Ok(mcp_tool_result(
+                &get_alignment_review(state, ctx, key).await?,
+            )?)
+        }
+        "alignment.submit" => {
+            ensure_scope(ctx, "alignment:write").map_err(anyhow_from_tracker)?;
+            let key = args
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("key is required"))?
+                .to_string();
+            let input: AlignmentSubmitInput = serde_json::from_value(args)?;
+            Ok(mcp_tool_result(
+                &submit_alignment_review(state, ctx, &key, input).await?,
+            )?)
+        }
+        "alignment.decide" => {
+            ensure_scope(ctx, "alignment:write").map_err(anyhow_from_tracker)?;
+            let key = args
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("key is required"))?
+                .to_string();
+            let input: AlignmentDecisionInput = serde_json::from_value(args)?;
+            Ok(mcp_tool_result(
+                &decide_alignment_review(state, ctx, &key, input).await?,
             )?)
         }
         _ => Err(anyhow!("unknown tool: {name}")),

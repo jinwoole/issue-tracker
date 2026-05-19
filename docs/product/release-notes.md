@@ -1,5 +1,27 @@
 # Release Notes
 
+## Sprint 004
+
+Sprint 004 introduces the Agent Alignment Review MVP as the first killer workflow and updates the public framing to: **A local-first, issue-based control plane for coding agents.**
+
+### User-visible changes
+
+- README, product positioning, MCP quickstart, CLI reference, and Korean README now describe Agent Alignment Review across CLI, HTTP, and MCP.
+- New alignment scopes are documented: `alignment:read` for review lookup and `alignment:write` for submitting or deciding reviews.
+- Token examples now include alignment scopes where the quickstart demonstrates the review loop.
+- Bearer-token examples in the edited docs use complete environment-variable forms such as `Authorization: Bearer ${ISSUE_TRACKER_MCP_TOKEN}`.
+
+### Agent Alignment Review notes
+
+- MCP tools: `alignment.get`, `alignment.submit`, and `alignment.decide`.
+- HTTP routes: `GET/PUT /api/v1/workspaces/{workspace}/issues/{issue_key}/alignment` and `POST /api/v1/workspaces/{workspace}/issues/{issue_key}/alignment/decision`.
+- CLI commands: `issue-tracker alignment get|submit|decide ... --workspace <workspace>`.
+- Guardrail: the actor that submitted an alignment review cannot decide its own review.
+
+### Known gaps
+
+- The MVP is still local/headless; there is no hosted approval UI or notification workflow.
+
 ## Sprint 003
 
 Sprint 003 rewrites the main onboarding path for potential users: the README now leads with user value, a single copy-pasteable MCP quickstart, accurate token examples, and links into focused guides instead of internal sprint language.
@@ -69,7 +91,7 @@ Sprint 001 is the v0.1 wedge: a local-first, single-binary issue system that age
 
 ### Agent integration notes
 
-- Hermes Agent should use an HTTP MCP server entry in `~/.hermes/config.yaml` with `url: "http://127.0.0.1:8787/mcp"` and an `Authorization: Bearer YOUR_TOKEN` header.
+- Hermes Agent should use an HTTP MCP server entry in `~/.hermes/config.yaml` with `url: "http://127.0.0.1:8787/mcp"` and `Authorization: "Bearer ${ISSUE_TRACKER_MCP_TOKEN}"`.
 - Codex should register Issue Tracker as a URL-based MCP server with `codex mcp add issue-tracker --url http://127.0.0.1:8787/mcp --bearer-token-env-var ISSUE_TRACKER_MCP_TOKEN`.
 - Claude Code should be configured for Streamable HTTP/HTTP MCP, not stdio, and should send the same bearer authorization header on every request.
 
