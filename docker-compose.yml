@@ -1,0 +1,25 @@
+services:
+  issue-tracker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: issue-tracker:local
+    environment:
+      ISSUE_TRACKER_STATE_DIR: /data
+      ISSUE_TRACKER_WORKSPACE: ${ISSUE_TRACKER_WORKSPACE:-docker-workspace}
+      ISSUE_TRACKER_PROJECT: ${ISSUE_TRACKER_PROJECT:-CORE}
+      RUST_LOG: ${RUST_LOG:-info}
+    ports:
+      - "${ISSUE_TRACKER_PORT:-8787}:8787"
+    volumes:
+      - issue-tracker-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "issue-tracker", "--state-dir", "/data", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+volumes:
+  issue-tracker-data:

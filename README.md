@@ -104,6 +104,37 @@ After connecting Hermes, Codex, Claude Code, or another Streamable HTTP MCP clie
 
 There is no separate `issue.events` MCP tool. Use `issue.get({"include_events": true})` to inspect issue events.
 
+## Docker Compose deployment
+
+The repository includes a local Docker Compose deployment path for release smoke testing and self-hosted use.
+
+```bash
+docker compose build
+docker compose up -d
+curl -fsS http://127.0.0.1:8787/healthz
+curl -fsS http://127.0.0.1:8787/readyz
+```
+
+The container initializes `/data` on first boot using:
+
+- `ISSUE_TRACKER_WORKSPACE` default: `docker-workspace`
+- `ISSUE_TRACKER_PROJECT` default: `CORE`
+- `ISSUE_TRACKER_STATE_DIR` default inside the container: `/data`
+
+For a deterministic end-to-end deployment gate, run:
+
+```bash
+scripts/docker-compose-smoke.sh
+```
+
+If your user cannot access `/var/run/docker.sock`, run the same gate with sudo:
+
+```bash
+DOCKER='sudo docker' scripts/docker-compose-smoke.sh
+```
+
+The smoke test builds the image, starts Compose with a fresh named volume, verifies `/healthz` and `/readyz`, creates a scoped agent token, checks `/api/v1/auth/me`, verifies MCP `tools/list` required scopes including alignment tools, creates an issue, submits an Agent Alignment Review over HTTP, reads it back, and tears the stack down.
+
 ## Connect an agent client
 
 - **Hermes Agent:** add an HTTP MCP server in `~/.hermes/config.yaml` with `url: "http://127.0.0.1:8787/mcp"` and `Authorization: "Bearer ${ISSUE_TRACKER_MCP_TOKEN}"`, then restart Hermes.

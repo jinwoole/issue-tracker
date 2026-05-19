@@ -8,6 +8,7 @@ This checklist is the product release gate. Keep it deterministic. Prefer adding
 - [ ] `cargo clippy --all-targets --all-features -- -D warnings`
 - [ ] `cargo test`
 - [ ] Build binary from clean checkout or current tree.
+- [ ] Verify Docker Compose deployment with `scripts/docker-compose-smoke.sh`.
 - [ ] Initialize a fresh temporary state directory.
 - [ ] Verify `issue-tracker health` succeeds.
 - [ ] Start server on a random local port.

@@ -1,0 +1,11 @@
+.git
+.gitignore
+target
+.issue-tracker
+*.db
+*.sqlite
+*.sqlite3
+Dockerfile
+README.md
+docs
+scripts
