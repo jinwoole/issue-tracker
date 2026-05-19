@@ -129,7 +129,15 @@ fn source_route_parser_covers_expected_public_routes() {
     assert!(operations.contains(&("/api/v1/workspaces/{workspace}/issues".to_string(), "post",)));
     assert!(operations.contains(&(
         "/api/v1/workspaces/{workspace}/issues/{issue_key}/alignment".to_string(),
+        "get",
+    )));
+    assert!(operations.contains(&(
+        "/api/v1/workspaces/{workspace}/issues/{issue_key}/alignment".to_string(),
         "put",
+    )));
+    assert!(operations.contains(&(
+        "/api/v1/workspaces/{workspace}/issues/{issue_key}/alignment/decision".to_string(),
+        "post",
     )));
 }
 
@@ -1680,9 +1688,62 @@ async fn openapi_documents_real_methods_and_scopes() {
             ["x-issue-tracker-required-scopes"],
         json!(["issue:comment"])
     );
+    assert_eq!(
+        openapi["paths"]["/api/v1/workspaces/{workspace}/issues/{issue_key}/alignment"]["get"]
+            ["x-issue-tracker-required-scopes"],
+        json!(["alignment:read"])
+    );
+    assert_eq!(
+        openapi["paths"]["/api/v1/workspaces/{workspace}/issues/{issue_key}/alignment"]["put"]
+            ["x-issue-tracker-required-scopes"],
+        json!(["alignment:write"])
+    );
+    assert_eq!(
+        openapi["paths"]["/api/v1/workspaces/{workspace}/issues/{issue_key}/alignment/decision"]
+            ["post"]["x-issue-tracker-required-scopes"],
+        json!(["alignment:write"])
+    );
     assert!(openapi["components"]["schemas"]["Issue"].is_object());
     assert!(openapi["components"]["schemas"]["CreateIssueInput"].is_object());
     assert!(openapi["components"]["schemas"]["CreateTokenInput"].is_object());
+    assert_eq!(
+        openapi["components"]["schemas"]["AlignmentReview"]["required"],
+        json!([
+            "id",
+            "issue_key",
+            "status",
+            "summary",
+            "evidence",
+            "notes",
+            "submitted_by",
+            "submitted_at",
+            "updated_at",
+            "metadata"
+        ])
+    );
+    assert_eq!(
+        openapi["components"]["schemas"]["AlignmentReview"]["properties"]["status"]["enum"],
+        json!([
+            "submitted",
+            "approved",
+            "changes_requested",
+            "rejected",
+            "needs_review"
+        ])
+    );
+    assert_eq!(
+        openapi["components"]["schemas"]["AlignmentSubmitInput"]["required"],
+        json!(["summary"])
+    );
+    assert_eq!(
+        openapi["components"]["schemas"]["AlignmentDecisionInput"]["required"],
+        json!(["decision"])
+    );
+    assert_eq!(
+        openapi["components"]["schemas"]["AlignmentDecisionInput"]["properties"]["decision"]
+            ["enum"],
+        json!(["approved", "changes_requested", "rejected", "needs_review"])
+    );
     assert!(openapi["components"]["schemas"]["PaginationQuery"].is_object());
     assert!(openapi["components"]["schemas"]["ErrorResponse"].is_object());
     assert!(
@@ -2671,6 +2732,7 @@ async fn alignment_review_flow_enforces_scopes_self_approval_and_mcp_visibility(
         &["issue:read", "alignment:read"],
         &["CORE"],
     );
+    let no_alignment_read = create_token(&workspace, "founder", &["issue:read"], &["CORE"]);
     let app_limited = create_token(
         &workspace,
         "founder",
@@ -2700,6 +2762,19 @@ async fn alignment_review_flow_enforces_scopes_self_approval_and_mcp_visibility(
         .unwrap();
     assert_eq!(created["key"], "CORE-1");
 
+    let alignment_event_count = || -> i64 {
+        let conn =
+            rusqlite::Connection::open(tmp.path().join(".issue-tracker/issue-tracker.sqlite"))
+                .unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE action LIKE 'alignment_review.%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let events_before_pre_submit_forbidden = alignment_event_count();
+
     let allowlist_denied = client
         .put(format!(
             "{base}/api/v1/workspaces/personal/issues/CORE-1/alignment"
@@ -2710,6 +2785,7 @@ async fn alignment_review_flow_enforces_scopes_self_approval_and_mcp_visibility(
         .await
         .unwrap();
     assert_eq!(allowlist_denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(alignment_event_count(), events_before_pre_submit_forbidden);
 
     let review: Value = client
         .put(format!(
@@ -2732,6 +2808,45 @@ async fn alignment_review_flow_enforces_scopes_self_approval_and_mcp_visibility(
     assert_eq!(review["status"], "submitted");
     assert_eq!(review["submitted_by"]["handle"], "builder");
     assert!(review["decided_by"].is_null());
+
+    let read_review: Value = client
+        .get(format!(
+            "{base}/api/v1/workspaces/personal/issues/CORE-1/alignment"
+        ))
+        .bearer_auth(&read_only)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(read_review["issue_key"], "CORE-1");
+    assert_eq!(read_review["summary"], review["summary"]);
+
+    let missing_scope_read = client
+        .get(format!(
+            "{base}/api/v1/workspaces/personal/issues/CORE-1/alignment"
+        ))
+        .bearer_auth(&no_alignment_read)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_scope_read.status(), StatusCode::FORBIDDEN);
+
+    let allowlist_read_denied = client
+        .get(format!(
+            "{base}/api/v1/workspaces/personal/issues/CORE-1/alignment"
+        ))
+        .bearer_auth(&app_limited)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowlist_read_denied.status(), StatusCode::FORBIDDEN);
+
+    let state_before_forbidden_mutations = read_review.clone();
+    let events_before_forbidden_mutations = alignment_event_count();
 
     for (id, name, arguments) in [
         (
@@ -2785,6 +2900,46 @@ async fn alignment_review_flow_enforces_scopes_self_approval_and_mcp_visibility(
         .unwrap();
     assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
 
+    let (_, mcp_self_decide) = mcp_post(
+        &client,
+        &base,
+        &builder,
+        json!({"jsonrpc": "2.0", "id": 33, "method": "tools/call", "params": {"name": "alignment.decide", "arguments": {"key": "CORE-1", "decision": "approved", "rationale": "self approval via MCP"}}}),
+    )
+    .await;
+    assert_eq!(
+        mcp_self_decide["error"]["data"]["required"],
+        "independent alignment reviewer"
+    );
+
+    let (_, mcp_allowlist_denied) = mcp_post(
+        &client,
+        &base,
+        &app_limited,
+        json!({"jsonrpc": "2.0", "id": 34, "method": "tools/call", "params": {"name": "alignment.submit", "arguments": {"key": "CORE-1", "summary": "wrong project via MCP"}}}),
+    )
+    .await;
+    assert_eq!(mcp_allowlist_denied["error"]["data"]["code"], "forbidden");
+
+    let state_after_forbidden_mutations: Value = client
+        .get(format!(
+            "{base}/api/v1/workspaces/personal/issues/CORE-1/alignment"
+        ))
+        .bearer_auth(&read_only)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        state_after_forbidden_mutations,
+        state_before_forbidden_mutations
+    );
+    assert_eq!(alignment_event_count(), events_before_forbidden_mutations);
+
     let decision: Value = client
         .post(format!(
             "{base}/api/v1/workspaces/personal/issues/CORE-1/alignment/decision"
@@ -2836,8 +2991,156 @@ async fn alignment_review_flow_enforces_scopes_self_approval_and_mcp_visibility(
         .unwrap();
     assert_eq!(updated_review["status"], "submitted");
     assert!(updated_review["decision"].is_null());
+    assert!(updated_review["rationale"].is_null());
     assert!(updated_review["decided_by"].is_null());
     assert!(updated_review["decided_at"].is_null());
+
+    client
+        .post(format!("{base}/api/v1/workspaces/personal/issues"))
+        .bearer_auth(&builder)
+        .json(&json!({"project": "CORE", "title": "MCP alignment review"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let (_, mcp_submitted) = mcp_post(
+        &client,
+        &base,
+        &builder,
+        json!({"jsonrpc": "2.0", "id": 35, "method": "tools/call", "params": {"name": "alignment.submit", "arguments": {"key": "CORE-2", "summary": "MCP direct submit", "evidence": {"test": "mcp"}, "notes": {"lane": "acceptance"}}}}),
+    )
+    .await;
+    assert_eq!(
+        mcp_submitted["result"]["structuredContent"]["summary"],
+        "MCP direct submit"
+    );
+    assert_eq!(
+        mcp_submitted["result"]["structuredContent"]["submitted_by"]["handle"],
+        "builder"
+    );
+
+    let (_, mcp_decided) = mcp_post(
+        &client,
+        &base,
+        &founder,
+        json!({"jsonrpc": "2.0", "id": 36, "method": "tools/call", "params": {"name": "alignment.decide", "arguments": {"key": "CORE-2", "decision": "changes_requested", "rationale": "MCP direct decide"}}}),
+    )
+    .await;
+    assert_eq!(
+        mcp_decided["result"]["structuredContent"]["decision"],
+        "changes_requested"
+    );
+    assert_eq!(
+        mcp_decided["result"]["structuredContent"]["decided_by"]["handle"],
+        "founder"
+    );
+
+    client
+        .post(format!("{base}/api/v1/workspaces/personal/issues"))
+        .bearer_auth(&builder)
+        .json(&json!({"project": "CORE", "title": "CLI alignment submit"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let cli_submit = bin()
+        .args([
+            "--state-dir",
+            &workspace,
+            "--json",
+            "alignment",
+            "submit",
+            "CORE-3",
+            "--workspace",
+            "personal",
+            "--summary",
+            "CLI JSON submit",
+            "--evidence",
+            r##"{"check":"cli"}"##,
+            "--notes",
+            r##"{"mode":"json"}"##,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli_submit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli_submit.stderr)
+    );
+    let cli_submitted: Value = serde_json::from_slice(&cli_submit.stdout).unwrap();
+    assert_eq!(cli_submitted["issue_key"], "CORE-3");
+    assert_eq!(cli_submitted["evidence"]["check"], "cli");
+
+    client
+        .post(format!("{base}/api/v1/workspaces/personal/issues"))
+        .bearer_auth(&builder)
+        .json(&json!({"project": "CORE", "title": "CLI alignment decide"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    client
+        .put(format!(
+            "{base}/api/v1/workspaces/personal/issues/CORE-4/alignment"
+        ))
+        .bearer_auth(&builder)
+        .json(&json!({"summary": "Builder submitted for CLI decision"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let cli_decide = bin()
+        .args([
+            "--state-dir",
+            &workspace,
+            "--json",
+            "alignment",
+            "decide",
+            "CORE-4",
+            "--workspace",
+            "personal",
+            "--decision",
+            "approved",
+            "--rationale",
+            "CLI JSON decision",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli_decide.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli_decide.stderr)
+    );
+    let cli_decided: Value = serde_json::from_slice(&cli_decide.stdout).unwrap();
+    assert_eq!(cli_decided["decision"], "approved");
+    assert_eq!(cli_decided["rationale"], "CLI JSON decision");
+
+    let cli_get = bin()
+        .args([
+            "--state-dir",
+            &workspace,
+            "--json",
+            "alignment",
+            "get",
+            "CORE-4",
+            "--workspace",
+            "personal",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli_get.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli_get.stderr)
+    );
+    let cli_got: Value = serde_json::from_slice(&cli_get.stdout).unwrap();
+    assert_eq!(cli_got["issue_key"], "CORE-4");
+    assert_eq!(cli_got["status"], "approved");
 
     let events: Value = client
         .get(format!(
@@ -2888,6 +3191,23 @@ async fn alignment_review_flow_enforces_scopes_self_approval_and_mcp_visibility(
             .unwrap_or_else(|| panic!("missing MCP tool {name}"));
         assert_eq!(tool["_meta"]["requiredScope"], scope);
     }
+    let alignment_submit_tool = write_tools
+        .iter()
+        .find(|tool| tool["name"] == "alignment.submit")
+        .unwrap();
+    assert_eq!(
+        alignment_submit_tool["inputSchema"]["required"],
+        json!(["key", "summary"])
+    );
+    assert!(alignment_submit_tool["inputSchema"]["properties"]["evidence"].is_object());
+    let alignment_decide_tool = write_tools
+        .iter()
+        .find(|tool| tool["name"] == "alignment.decide")
+        .unwrap();
+    assert_eq!(
+        alignment_decide_tool["inputSchema"]["properties"]["decision"]["enum"],
+        json!(["approved", "changes_requested", "rejected", "needs_review"])
+    );
 
     let (_, tools) = mcp_post(
         &client,

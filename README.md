@@ -5,7 +5,7 @@
 
 **A local-first, issue-based control plane for coding agents.**
 
-Use it when you need to answer: **what work did an agent take, what authority did it use to change state, and what must a human approve?** State stays in SQLite, each actor gets scoped tokens, and every mutation is recorded in an append-only event log.
+Use it when you need to answer: **what work did an agent take, what authority did it use to change state, and what must an independent reviewer approve?** State stays in SQLite, each actor gets scoped tokens, and every mutation is recorded in an append-only event log.
 
 [📖 한국어](docs/ko/README.md) · [Five-minute MCP quickstart](docs/guide/agent-mcp-quickstart.md)
 
@@ -100,7 +100,7 @@ Expected result: HTTP 200 with a JSON-RPC `result.tools` array containing `actor
 
 After connecting Hermes, Codex, Claude Code, or another Streamable HTTP MCP client, try the alignment-review loop:
 
-> Use Issue Tracker MCP to identify yourself, search CORE issues, create one test issue, update it, add a comment, submit an Agent Alignment Review with evidence, ask for a separate human decision, change its status to done, then fetch it with `include_events: true` so I can verify the audit trail.
+> Use Issue Tracker MCP to identify yourself, search CORE issues, create one test issue, update it, add a comment, submit an Agent Alignment Review with evidence, ask for an independent reviewer decision, change its status to done, then fetch it with `include_events: true` so I can verify the audit trail.
 
 There is no separate `issue.events` MCP tool. Use `issue.get({"include_events": true})` to inspect issue events.
 
@@ -133,6 +133,21 @@ If your user cannot access `/var/run/docker.sock`, run the same gate with sudo:
 DOCKER='sudo docker' scripts/docker-compose-smoke.sh
 ```
 
+The smoke script passes Compose interpolation values with an explicit env file, so
+`DOCKER='sudo -E docker'` is not required. Custom ports and project keys work with
+plain sudo as well:
+
+```bash
+DOCKER='sudo docker' ISSUE_TRACKER_PORT=9876 ISSUE_TRACKER_PROJECT=ALT scripts/docker-compose-smoke.sh
+```
+
+The full release gate does not require Docker by default. Opt in to the Compose
+deployment smoke from the release gate with:
+
+```bash
+RUN_DOCKER_SMOKE=1 scripts/release-check.sh
+```
+
 The smoke test builds the image, starts Compose with a fresh named volume, verifies `/healthz` and `/readyz`, creates a scoped agent token, checks `/api/v1/auth/me`, verifies MCP `tools/list` required scopes including alignment tools, creates an issue, submits an Agent Alignment Review over HTTP, reads it back, and tears the stack down.
 
 ## Connect an agent client
@@ -150,17 +165,17 @@ For the full setup, see [Five-minute MCP quickstart for agent clients](docs/guid
 - **Actor:** a human, service, or agent identity that owns mutations.
 - **Token scope:** the permission set that controls both tool discovery and tool calls.
 - **Event log:** append-only history for issue changes, comments, links, and status updates.
-- **Agent Alignment Review:** an issue-attached review record where an agent submits scope, evidence, and notes, and a separate reviewer records `approved`, `changes_requested`, `rejected`, or `needs_review`.
+- **Agent Alignment Review:** an issue-attached review record where an agent submits scope, evidence, and notes, and a separate independent reviewer records `approved`, `changes_requested`, `rejected`, or `needs_review`.
 
 ## Agent Alignment Review MVP
 
-The first killer workflow is Agent Alignment Review: agents do work in issues, submit evidence, and a human or independent reviewer decides whether the work is aligned with the requested scope.
+The first killer workflow is Agent Alignment Review: agents do work in issues, submit evidence, and an independent reviewer decides whether the work is aligned with the requested scope.
 
 - **Scopes:** `alignment:read` allows `alignment.get`; `alignment:write` allows `alignment.submit` and `alignment.decide`. Normal issue work still needs `issue:*` scopes, and audit inspection still needs `event:read`.
 - **MCP:** call `alignment.submit` with `key`, `summary`, optional `evidence`, and optional `notes`; call `alignment.decide` with `key`, `decision`, and optional `rationale`.
 - **HTTP:** `GET/PUT /api/v1/workspaces/{workspace}/issues/{issue_key}/alignment` and `POST /api/v1/workspaces/{workspace}/issues/{issue_key}/alignment/decision`.
 - **CLI:** `issue-tracker alignment get|submit|decide ... --workspace <workspace>` for local review operations without an HTTP client.
-- **Safety rule:** the submitter cannot approve their own alignment review; use a separate actor/token for the reviewer.
+- **Safety rule:** the submitter cannot approve their own alignment review; use a separate actor/token for the reviewer. The current implementation does not require the reviewer actor to be human-only.
 
 ## Current limitations
 

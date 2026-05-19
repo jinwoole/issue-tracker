@@ -42,6 +42,7 @@ All paths below require a bearer token. Workspace paths also enforce workspace m
 | Users | `/api/v1/workspaces/{workspace}/users` | `actor:read`, `actor:manage` |
 | Actors | `/api/v1/workspaces/{workspace}/actors`, `/actors/{handle}`, `/disable` | `actor:read`, `actor:manage` |
 | Issues | `/api/v1/workspaces/{workspace}/issues`, `/issues/{issue_key}`, `/assign`, `/status`, `/archive`, `/external` | `issue:read`, `issue:create`, `issue:update`, `issue:assign`, `issue:status`, `issue:archive`, `external:write` |
+| Agent Alignment Review | `/api/v1/workspaces/{workspace}/issues/{issue_key}/alignment`, `/alignment/decision` | `alignment:read`, `alignment:write` |
 | Comments | `/api/v1/workspaces/{workspace}/issues/{issue_key}/comments`, `/comments/{comment_id}`, `/archive` | `issue:read`, `issue:comment` |
 | Labels | `/api/v1/workspaces/{workspace}/labels`, `/issues/{issue_key}/labels`, `/labels/{label_name}` | `label:read`, `label:manage`, `issue:update` |
 | Links | `/api/v1/workspaces/{workspace}/issues/{issue_key}/links` | `issue:read`, `issue:link` |
@@ -69,10 +70,32 @@ GET  /api/v1/workspaces/{workspace}/issues/{key}/events
 
 The release smoke must verify the actor shown by `/auth/me` is the same actor recorded on the mutation events.
 
+## Agent Alignment Review route family
+
+Agent Alignment Review routes attach review state to an issue and share the same authorization, project allowlist, attribution, and event-log semantics as the MCP alignment tools.
+
+- `GET /api/v1/workspaces/{workspace}/issues/{issue_key}/alignment` requires `alignment:read` and returns the current review state.
+- `PUT /api/v1/workspaces/{workspace}/issues/{issue_key}/alignment` requires `alignment:write` and submits or updates the review with `summary`, optional `evidence`, and optional `notes`.
+- `POST /api/v1/workspaces/{workspace}/issues/{issue_key}/alignment/decision` requires `alignment:write` and records a decision with `decision` plus optional `rationale`.
+
+Decision policy: this is an **independent reviewer decision** route, not a human-only route. The implementation requires the decision actor to differ from the submitter actor, but it does not require `ActorKind::Human`. Use a separate reviewer actor/token for approval workflows.
+
+Representative alignment HTTP flow:
+
+```text
+PUT  /api/v1/workspaces/{workspace}/issues/{key}/alignment
+                                                   -> alignment_review.submitted or alignment_review.updated event
+GET  /api/v1/workspaces/{workspace}/issues/{key}/alignment
+                                                   -> current review state
+POST /api/v1/workspaces/{workspace}/issues/{key}/alignment/decision
+                                                   -> alignment_review.decided event from independent reviewer actor
+```
+
 ## Authorization and event invariants
 
 - Routes that read workspace data require a read-like scope.
 - Routes that mutate state require the relevant write/manage scope.
+- Alignment reads require `alignment:read`; alignment submit/update/decision routes require `alignment:write`.
 - `GET /api/v1/auth/me` requires any valid bearer token, but no product scope.
 - Public readiness endpoints must not expose protected workspace data beyond the local workspace path already available to the process owner.
 - Mutations must be actor-attributed and event-logged.

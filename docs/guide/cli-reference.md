@@ -431,9 +431,9 @@ issue-tracker token revoke --workspace personal 01HXAMPLE0000000000000000
 
 ## Agent Alignment Review Commands
 
-Agent Alignment Review attaches a review record to an issue so agents can submit what they changed, with evidence, and a separate reviewer can approve or request changes. It is the MVP control-plane workflow for answering: what work did the agent take, what authority did it use, and what must a human approve?
+Agent Alignment Review attaches a review record to an issue so agents can submit what they changed, with evidence, and a separate reviewer can approve or request changes. It is the MVP control-plane workflow for answering: what work did the agent take, what authority did it use, and what must an independent reviewer approve?
 
-HTTP/MCP tokens need `alignment:read` for read operations and `alignment:write` for submit/decide operations. The CLI runs as the local system actor but exposes the same review shape.
+HTTP/MCP tokens need `alignment:read` for read operations and `alignment:write` for submit/decide operations. The CLI runs as the local system actor but exposes the same review shape. The current decision policy is independent-reviewer, not human-only: the submitter cannot decide their own review, but the deciding actor is not required to be `ActorKind::Human`.
 
 ### `alignment get`
 
@@ -474,7 +474,7 @@ issue-tracker alignment submit CORE-1 --workspace personal \
 
 ### `alignment decide`
 
-Records a reviewer decision. Valid decisions are `approved`, `changes_requested`, `rejected`, and `needs_review`.
+Records an independent reviewer decision. Valid decisions are `approved`, `changes_requested`, `rejected`, and `needs_review`.
 
 ```bash
 issue-tracker alignment decide <ISSUE_KEY> \

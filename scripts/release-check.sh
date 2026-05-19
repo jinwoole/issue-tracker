@@ -131,7 +131,9 @@ log "create smoke actors and tokens"
   --scope external:write \
   --scope project:read \
   --scope config:read \
-  --scope actor:read >"$TMP/token-smoke.json"
+  --scope actor:read \
+  --scope alignment:read \
+  --scope alignment:write >"$TMP/token-smoke.json"
 TOKEN="$(json_get "$TMP/token-smoke.json" token)"
 AUTH_HEADER_NAME="Authorization"
 AUTH_HEADER_VALUE="Bearer $TOKEN"
@@ -199,7 +201,7 @@ curl -fsS \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
   "$BASE/mcp" >"$TMP/mcp-tools.json"
 json_assert "$TMP/mcp-tools.json" 'any(t["name"] == "actor.me" for t in data["result"]["tools"]) and any(t["name"] == "issue.create" and t.get("_meta", {}).get("requiredScope") == "issue:create" for t in data["result"]["tools"])'
-json_assert "$TMP/mcp-tools.json" 'all(any(t["name"] == name and t.get("_meta", {}).get("requiredScope") == scope for t in data["result"]["tools"]) for name, scope in [("actor.me", "authenticated"), ("issue.search", "issue:read"), ("issue.get", "issue:read"), ("issue.create", "issue:create"), ("issue.update", "issue:update"), ("issue.change_status", "issue:status"), ("issue.comment", "issue:comment"), ("issue.set_external", "external:write")])'
+json_assert "$TMP/mcp-tools.json" 'all(any(t["name"] == name and t.get("_meta", {}).get("requiredScope") == scope for t in data["result"]["tools"]) for name, scope in [("actor.me", "authenticated"), ("issue.search", "issue:read"), ("issue.get", "issue:read"), ("issue.create", "issue:create"), ("issue.update", "issue:update"), ("issue.change_status", "issue:status"), ("issue.comment", "issue:comment"), ("issue.set_external", "external:write"), ("alignment.get", "alignment:read"), ("alignment.submit", "alignment:write"), ("alignment.decide", "alignment:write")])'
 
 log "MCP read-only token filters write tools and denies write calls"
 curl -fsS \
@@ -226,6 +228,19 @@ curl -fsS \
   -d '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"issue.create","arguments":{"project":"CORE","title":"Release smoke issue","labels":["smoke"]}}}' \
   "$BASE/mcp" >"$TMP/mcp-issue-create.json"
 json_assert "$TMP/mcp-issue-create.json" 'data["result"]["structuredContent"]["key"] == "CORE-1" and data["result"]["structuredContent"]["reporter"]["handle"] == "smoke-agent"'
+
+log "HTTP alignment PUT/GET"
+curl -fsS -X PUT \
+  -H "$AUTH_HEADER_NAME: $AUTH_HEADER_VALUE" \
+  -H "Content-Type: application/json" \
+  -d '{"summary":"Release-check alignment review","evidence":{"release_check":true},"notes":{"gate":"local"}}' \
+  "$BASE/api/v1/workspaces/smoke/issues/CORE-1/alignment" >"$TMP/http-alignment-put.json"
+json_assert "$TMP/http-alignment-put.json" 'data["status"] == "submitted" and data["summary"] == "Release-check alignment review" and data["submitted_by"]["handle"] == "smoke-agent"'
+curl -fsS \
+  -H "$AUTH_HEADER_NAME: $AUTH_HEADER_VALUE" \
+  "$BASE/api/v1/workspaces/smoke/issues/CORE-1/alignment" >"$TMP/http-alignment-get.json"
+json_assert "$TMP/http-alignment-get.json" 'data["status"] == "submitted" and data["summary"] == "Release-check alignment review" and data["evidence"]["release_check"] is True'
+
 curl -fsS \
   -H "$AUTH_HEADER_NAME: $AUTH_HEADER_VALUE" \
   -H "Accept: application/json, text/event-stream" \
@@ -253,11 +268,11 @@ curl -fsS \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"issue.get","arguments":{"key":"CORE-1","include_comments":true,"include_events":true}}}' \
   "$BASE/mcp" >"$TMP/mcp-issue-get-events.json"
-json_assert "$TMP/mcp-issue-get-events.json" 'data["result"]["structuredContent"]["comments"]["items"][0]["body"] == "Release smoke comment" and len(data["result"]["structuredContent"]["events"]["items"]) == 4 and all(e["actor"]["handle"] == "smoke-agent" for e in data["result"]["structuredContent"]["events"]["items"]) and any(e["action"] == "issue.created" for e in data["result"]["structuredContent"]["events"]["items"]) and any(e["action"] == "issue.updated" for e in data["result"]["structuredContent"]["events"]["items"]) and any(e["action"] == "comment.created" for e in data["result"]["structuredContent"]["events"]["items"]) and any(e["action"] == "issue.status_changed" for e in data["result"]["structuredContent"]["events"]["items"])'
+json_assert "$TMP/mcp-issue-get-events.json" 'data["result"]["structuredContent"]["comments"]["items"][0]["body"] == "Release smoke comment" and len(data["result"]["structuredContent"]["events"]["items"]) == 5 and all(e["actor"]["handle"] == "smoke-agent" for e in data["result"]["structuredContent"]["events"]["items"]) and any(e["action"] == "issue.created" for e in data["result"]["structuredContent"]["events"]["items"]) and any(e["action"] == "alignment_review.submitted" for e in data["result"]["structuredContent"]["events"]["items"]) and any(e["action"] == "issue.updated" for e in data["result"]["structuredContent"]["events"]["items"]) and any(e["action"] == "comment.created" for e in data["result"]["structuredContent"]["events"]["items"]) and any(e["action"] == "issue.status_changed" for e in data["result"]["structuredContent"]["events"]["items"])'
 curl -fsS \
   -H "$AUTH_HEADER_NAME: $AUTH_HEADER_VALUE" \
   "$BASE/api/v1/workspaces/smoke/issues/CORE-1/events" >"$TMP/issue-events.json"
-json_assert "$TMP/issue-events.json" 'len(data["items"]) == 4 and all(e["actor"]["handle"] == "smoke-agent" for e in data["items"])'
+json_assert "$TMP/issue-events.json" 'len(data["items"]) == 5 and all(e["actor"]["handle"] == "smoke-agent" for e in data["items"]) and any(e["action"] == "alignment_review.submitted" for e in data["items"])'
 
 log "unauthorized HTTP and MCP requests fail closed"
 if curl -fsS "$BASE/api/v1/auth/me" >"$TMP/unauthorized-http.json" 2>"$TMP/unauthorized-http.err"; then
@@ -270,5 +285,12 @@ curl -fsS \
   -d '{"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"release-check","version":"0"}}}' \
   "$BASE/mcp" >"$TMP/mcp-unauthorized.json"
 json_assert "$TMP/mcp-unauthorized.json" 'data["error"]["data"]["code"] == "unauthorized"'
+
+if [[ "${RUN_DOCKER_SMOKE:-0}" == "1" ]]; then
+  log "Docker Compose smoke (RUN_DOCKER_SMOKE=1)"
+  "$ROOT/scripts/docker-compose-smoke.sh"
+else
+  log "skip Docker Compose smoke (set RUN_DOCKER_SMOKE=1 to enable)"
+fi
 
 log "release check passed"

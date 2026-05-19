@@ -115,13 +115,69 @@ Expected response shape for a full issue-maintainer token:
       {"name": "issue.update", "_meta": {"requiredScope": "issue:update"}},
       {"name": "issue.change_status", "_meta": {"requiredScope": "issue:status"}},
       {"name": "issue.comment", "_meta": {"requiredScope": "issue:comment"}},
-      {"name": "issue.set_external", "_meta": {"requiredScope": "external:write"}}
+      {"name": "issue.set_external", "_meta": {"requiredScope": "external:write"}},
+      {"name": "alignment.get", "_meta": {"requiredScope": "alignment:read"}},
+      {"name": "alignment.submit", "_meta": {"requiredScope": "alignment:write"}},
+      {"name": "alignment.decide", "_meta": {"requiredScope": "alignment:write"}}
     ]
   }
 }
 ```
 
-A read-only token with only `issue:read` should still see `actor.me`, `issue.search`, and `issue.get`, but must not see or successfully call write tools such as `issue.create`.
+A read-only token with only `issue:read` should still see `actor.me`, `issue.search`, and `issue.get`, but must not see or successfully call write tools such as `issue.create`. A token with `alignment:read` can discover/call `alignment.get`; `alignment.submit` and `alignment.decide` require `alignment:write`.
+
+### Agent Alignment Review tools
+
+Agent Alignment Review is exposed over MCP as issue-attached review state. These tools use the same implementation as HTTP/CLI mutations and the same event-log semantics:
+
+- `alignment.get` requires `alignment:read` and returns the current review state for an issue.
+- `alignment.submit` requires `alignment:write` and submits or replaces the current review summary/evidence/notes.
+- `alignment.decide` requires `alignment:write` and records an independent reviewer decision.
+
+Decision policy: the current public contract is an **independent reviewer decision**. The implementation enforces that the actor deciding a review is not the actor that submitted the review; it does not require the deciding actor to have `ActorKind::Human`. Use a separate reviewer actor/token for real approval loops.
+
+Example `alignment.get` call:
+
+```json
+{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"alignment.get","arguments":{"key":"CORE-1"}}}
+```
+
+Example `alignment.submit` call:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 11,
+  "method": "tools/call",
+  "params": {
+    "name": "alignment.submit",
+    "arguments": {
+      "key": "CORE-1",
+      "summary": "Agent completed the scoped change",
+      "evidence": {"tests": ["cargo test"], "diff": "git diff"},
+      "notes": {"policy": "independent reviewer required"}
+    }
+  }
+}
+```
+
+Example `alignment.decide` call:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 12,
+  "method": "tools/call",
+  "params": {
+    "name": "alignment.decide",
+    "arguments": {
+      "key": "CORE-1",
+      "decision": "approved",
+      "rationale": "Evidence matches the requested scope"
+    }
+  }
+}
+```
 
 ## Canonical issue-agent loop
 
@@ -134,6 +190,8 @@ actor.me
   -> issue.create
   -> issue.update or issue.change_status
   -> issue.comment
+  -> alignment.submit({"key":"CORE-1", ...}) with evidence and notes
+  -> alignment.decide({"key":"CORE-1", ...}) from an independent reviewer actor/token
   -> issue.set_external where applicable
   -> issue.get({"key":"CORE-1","include_events":true}) for audit inspection
 ```
@@ -205,6 +263,7 @@ Claude Code MCP configuration varies by version, but the important contract is t
 
 - `initialize` succeeds with a real token and returns `serverInfo.name = "issue-tracker"` plus `tools` capability.
 - `tools/list` succeeds with a full token and includes `actor.me` plus scoped issue tools with `_meta.requiredScope`.
+- `tools/list` includes `alignment.get` with `alignment:read` and `alignment.submit`/`alignment.decide` with `alignment:write` when the token has those scopes.
 - A read-only token does not list write tools and receives a JSON-RPC `forbidden` error if it calls a write tool directly.
 - Missing MCP auth returns JSON-RPC `data.code = "unauthorized"`.
 - A representative mutation writes an event attributed to the token actor.
