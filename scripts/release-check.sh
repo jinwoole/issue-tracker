@@ -54,6 +54,7 @@ from pathlib import Path
 
 required = [
     "README.md",
+    "CONTRIBUTING.md",
     "docs/product/positioning.md",
     "docs/product/sprint-001.md",
     "docs/product/release-notes.md",

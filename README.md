@@ -7,7 +7,7 @@
 
 Use it when you need to answer: **what work did an agent take, what authority did it use to change state, and what must an independent reviewer approve?** State stays in SQLite, each actor gets scoped tokens, and every mutation is recorded in an append-only event log.
 
-[📖 한국어](docs/ko/README.md) · [Five-minute MCP quickstart](docs/guide/agent-mcp-quickstart.md)
+[📖 한국어](docs/ko/README.md) · [Five-minute MCP quickstart](docs/guide/agent-mcp-quickstart.md) · [Contributing](CONTRIBUTING.md)
 
 ## What you get
 
